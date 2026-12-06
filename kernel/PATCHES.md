@@ -1,0 +1,236 @@
+# kernel/ — EN7581 realdev 内核补丁与配置（opros_dev 权威件）
+
+- 拆分来源：`opros_fwdfast` @ `f4effb48cfad41d19df95ddbe3e22346037aa5bc`（2026-12-06）。
+- 设计依据：`wp12s11r6_split_design.md`（sha `cafb2db4…`）§2.2、§5.2、§5.3；本文件按
+  **拆分后当前现实**重写（bridge2 已是独立模块，主补丁已移除 net/bridge 集成）。
+- 当前内核口径：**6.18.60 `#147`**（Boot #50/#51 生产内核，`CONFIG_BRIDGE=n`，
+  `CONFIG_MACSEC=m`）。
+
+## 0. 当前基线身份（2026-12-06）
+
+| 项 | 值 |
+|---|---|
+| 内核版本 | 6.18.60，banner `#147 SMP Sat Dec  5 23:41:18 CST 2026`（`.version=147`） |
+| `Image.gz` | sha256 `1d9d8c86f71ce388c4511e8d8bf58f4e6eda9c73440a627c724d943cc1dc25a5` / 17,089,243 B |
+| `System.map` | sha256 `1e99dc1cca91ec4af6937c58974658c887a4116867d94e4394c6cec2de279d56` / 2,970,103 B |
+| `.config`（= 交付 defconfig） | sha256 `3751ad06a53c52f20f7953f4f01ff6eab583a14e091d52a9a4b6ff4e4e5a76d1` / 134,126 B |
+| `Module.symvers` | sha256 `b2d2f7c81da1dc42e8ec57c07081a56504f136dcf1211a874a24f853e3b2754b` / 565,219 B |
+| 上一内核 `#146` | `Image.gz` `b73a1054b89991d22531066a2ed8c62d068a704830e765525d7b52f78ea2c8b3` / 17,088,750 B；symvers `00124fcfb2ab4d3896b38c84c1b10723ad74e3ba3fd2828a9a6f2a677a4b6c2a` |
+| 更早 `#142` | `Image.gz` `44b7a4143a546c7077d7716609a51577f5a9fb7f89d8b3edf6553070e424c74e` / 17,210,099 B |
+| 可回退 `#141` | `Image.gz` `6b8e4630bafb55866d84892e691b968b6c369879eb8eee0c320da38231cae007` / 17,210,142 B |
+| 可回退 `#140` | `Image.gz` `14d272659463982a4a84d2da1a46055e3d69b9bcdd88dd1bd61848d057e92e73` / 17,210,138 B |
+
+> 哈希按“同工具链、同配置、同源码、同构建路径”复现；不同 GCC/binutils 或路径不保证
+> 逐字节一致。以上为实验服务器（ax3lab）验收基线。
+
+## 1. 文件清单
+
+| 文件 | 说明 |
+|---|---|
+| `patches/0001-xg040g-md-realdev-vs-ponwrt.patch` | **主补丁（reduced，98 文件）**：PONWRT 侧内核树 → realdev 的源码 delta；**不含 net/bridge 集成**（bridge2 已模块化） |
+| `patches/0001-files.txt` | reduced 主补丁逐文件清单（2 A / 51 D / 45 M） |
+| `patches/0001-dryrun-reduced.log` | reduced 主补丁对 PONWRT 参考树 dry-run 证据（98/98 rc=0） |
+| `patches/0001-dryrun-ponwrt-builddir.log` | 拆分前 full-116 主补丁 dry-run 证据（116/116 rc=0；历史） |
+| `patches/history/0001-xg040g-md-realdev-vs-ponwrt-full-116.patch` | 拆分前 full-116 主补丁原件（含 net/bridge 集成；仅供审计/回退） |
+| `patches/history/0001-files-full-116.txt` | full-116 逐文件清单（5 A / 51 D / 60 M） |
+| `patches/history/README.md` | 历史件说明（为何保留、何时退役） |
+| `patches/0001-ros-compact-link-notify.patch` | IT-BR-02 S-1：RTM_NEWLINK/DELLINK compact link 通知（#141） |
+| `patches/0002-ros-ppp-siocgpppstats-44b.patch` | **K1 PPP ABI**：`SIOCGPPPSTATS` 44 B（Boot #43） |
+| `patches/0004-kconfig-bridge2-module-deps.patch` | `CONFIG_BRIDGE=n` 后 `LLC`/`STP`/`NETFILTER_FAMILY_BRIDGE` 可见化（Boot #49） |
+| `patches/wp12c19r_bond_enslave_align.patch` | **build-time**：`bond_enslave` IFF_UP→`dev_close` 对齐官方 5.6.3 |
+| `patches/wp12c19t_bond_release_reopen_align.patch` | **build-time**：`__bond_release_one` 恢复从设备 IFF_UP（D-3） |
+| `patches/wp12c19r-bond-dryrun.log` | bonding 补丁 dry-run 证据 |
+| `patches/rsync-raw-delta-list.txt` | full-116 生成前的 rsync 差异原始清单（审计） |
+| `config/xg-040g-md-realdev.config` | **#147 有效 `.config` / 交付 defconfig**（`3751ad06…`） |
+| `config/xg-040g-md-realdev-bridge2-module.config` | Boot #49 `#146` 有效 `.config` 快照（`25e57caa…`；历史） |
+| `config/wp12s11r7_bridge_n.diff` | `CONFIG_BRIDGE=n` 的 34 行级联 diff（证据） |
+| `dts/en7581-xg-040g-md-fp.dts` | 2026-12-04 权威板级 DTS（`7dca6713…`，与 realdev 树逐字节一致） |
+| `dts/en7581.dtsi` / `dts/Makefile.airoha` | airoha DTS 公共文件与 Makefile 快照 |
+| `dts/apply_dts.py`、`dts/DTS_NOTES*.md`、`dts/en7581-xg-040g-md-fp.staged.dts` | 板级 DTS 安装器、说明与历史 staged 版（`dc88b65f…`） |
+| `tools/legacy/apply_kernel_support.py` | 历史 hook 准备脚本（已被主补丁取代；存档，不进构建路径） |
+
+## 2. 主补丁（reduced，98 文件）
+
+### 2.1 为什么是 reduced
+
+2026-12-05 用户追加裁定：`bridge2` 做成 `opros_fwdfast/modules/bridge2/` 独立模块，
+对齐官方 RouterOS 5.6.3 `bridge2.ko`（`e492c37e…`）。Boot #49 已把标准桥配置为
+`CONFIG_BRIDGE=n` 并从模块树构建 `bridge2.ko`（`1937f186…`/3,241,824 B），导出面
+21/21 对齐官方。因此内核主补丁不再需要 `net/bridge/` 集成：原 116 文件中的
+**18 条 net/bridge 条目（3 A + 15 M）**已移除，语义折叠进模块源码。
+
+- reduced patch sha256：`c41804be339b2f4525375b6a1ceb5ec4c0e65580f59f4c029b0e463c059e15a7`
+- 统计：**98 文件 = 2 A / 51 D / 45 M**；约 755 KB。
+- dry-run：对 PONWRT 侧参考树
+  `patch -p1 --dry-run --batch --forward -E` → **rc=0，98/98，0 FAILED**
+  （`patches/0001-dryrun-reduced.log`）。
+
+被移除的 18 条（现属 `opros_fwdfast/modules/bridge2/`）：
+
+```
+A net/bridge/fast_path.c
+A net/bridge/ctl.h
+A net/bridge/br_dhcp_snooping.c
+M net/bridge/Makefile
+M net/bridge/br.c
+M net/bridge/br_device.c
+M net/bridge/br_fdb.c
+M net/bridge/br_forward.c
+M net/bridge/br_if.c
+M net/bridge/br_input.c
+M net/bridge/br_ioctl.c
+M net/bridge/br_mrp.c
+M net/bridge/br_multicast.c
+M net/bridge/br_netlink.c
+M net/bridge/br_private.h
+M net/bridge/br_stp_if.c
+M net/bridge/br_vlan.c
+M net/bridge/netfilter/nft_reject_bridge.c
+```
+
+> **行尾纪律**：full/reduced 主补丁中有 5 个文件块携带 CRLF（`mt7530-mmio.c`、
+> `fwdfast_abi.c`、`fwdfast_hooks.c`、`fwdfast_tunnel.c`、`ros_fastpath.h`）。
+> GNU patch 2.7.6 依靠补丁中的 CRLF 触发“忽略 CR”启发式；**不得对补丁做换行归一化**，
+> 否则 dry-run 会在上述文件上误报 reversed。
+
+### 2.2 生成方法与审计
+
+full-116 由两棵树的校验和级对比产生（`rsync -rcn --delete` + 逐文件 `diff -u`），
+生成脚本与排除项见 `patches/rsync-raw-delta-list.txt`。reduced 由 full 按路径过滤
+得到（删除 `net/bridge/*` 18 块，其余字节不变）。full-116 与清单保存在
+`patches/history/`，供审计与“过渡 fallback”回退；生产构建只使用 reduced。
+
+### 2.3 应用
+
+```bash
+cd <PONWRT>/build_dir/target-aarch64_cortex-a53_musl/linux-airoha_an7581/linux-6.18.60
+patch -p1 -E < <repo>/kernel/patches/0001-xg040g-md-realdev-vs-ponwrt.patch
+```
+
+`-E` 显式删除被补丁清空的文件（主补丁含 51 个删除项）。
+
+## 3. K1：PPP `SIOCGPPPSTATS` 44 B（`patches/0002-…`）
+
+- patch sha256：`422700654356c0bc25c5c376f1a7eae51019f1db308c537254232ae11054b153`
+- 变更：`drivers/net/ppp/ppp_generic.c` 的 `ppp_net_siocdevprivate()`
+  `SIOCGPPPSTATS` 分支把 `copy_to_user` 长度由 76 B 改为 44 B
+  （`sizeof(struct pppstat)`）；局部仍为 76 B，`ppp_get_stats()` 仍写满 76 B。
+- 官方证据：官方 7.26beta7 `ppp_generic.ko`（`970e0d34…`/44,440 B）在
+  `ppp_net_ioctl@0x2ff8` 执行 `mov x2,#0x2c`；76 B 写穿覆盖用户态保存的
+  `r4/r5/r6/LR` → PC=0 → SIGSEGV（见 `docs/exemptions/` 的 K1 条目）。
+- **归属裁定（2026-12-05 主代理，D1）**：K1 是 RouterOS 通用 PPP ABI，但按本波
+  裁定**归 `opros_dev`**，与其它内核补丁同处；构建顺序固定为“平台补丁先、K1 后”。
+- 应用（在 reduced 0001 与 compact 之后）：
+
+```bash
+patch -p1 < <repo>/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch
+```
+
+两条补丁都触及 `ppp_generic.c` 的不同 hunk；先 `--dry-run` 确认顺序。
+
+## 4. `0004`：bridge2 模块化 Kconfig 依赖
+
+- patch sha256：`80ac502ab83c8ba443be7f2b6e039ae8eaec1bbe3118e37aa81d29bc159a2dc4`
+- 变更：`net/llc/Kconfig`、`net/802/Kconfig`、`net/netfilter/Kconfig` 各加 1 行
+  prompt，使 `LLC=y`、`STP=y`、`NETFILTER_FAMILY_BRIDGE=y` 在 `CONFIG_BRIDGE=n`
+  后仍可设。`bridge2.ko` 链接期需要 `llc_mac_hdr_init`、`stp_proto_register/unregister`，
+  且 ebtables 需要 `NFPROTO_BRIDGE` hook family。
+- 应用：在 0001 之后、构建配置之前。
+
+## 5. IT-BR-02：compact link 通知（`patches/0001-ros-compact-link-notify.patch`）
+
+- patch sha256：`603e548e42a5baa91a085892b548e3dde3c7a514daa84dda9935280736a8be38`
+- 变更：`net/core/rtnetlink.c:rtmsg_ifinfo_build_skb()` 的 `ext_filter_mask`
+  由 `0` 改为 `0x80000000u`，使 RTM_NEWLINK/RTM_DELLINK 通知与官方 5.6.3 一样
+  发送 compact link 记录（156 B 私有布局）。
+- 证据与影响面：见设计文档 §2.2.0；QEMU V0/V1/V2×5/V4/V5 与 Boot #42 板级 PASS。
+- 应用：在 0001 之后。
+
+## 6. bonding 对齐（build-time，非树内）
+
+`wp12c19r_bond_enslave_align.patch`（`177dfc0a…`）把 stock 6.18 的
+`bond_enslave` IFF_UP→`-EPERM` 改为官方 5.6.3 的 `dev_close(slave_dev)`。
+`wp12c19t_bond_release_reopen_align.patch`（`3d7718bc…`）在
+`__bond_release_one()` 中快照并在释放后恢复从设备 IFF_UP（D-3）。
+
+两个补丁**不进入内核树**，只在构建 patched `bonding.ko` 时临时应用并回滚：
+
+```bash
+cp $K/Module.symvers /tmp/Module.symvers.bak      # 保护基线 b2d2f7c8…
+cd $K
+patch -p1 < <repo>/kernel/patches/wp12c19r_bond_enslave_align.patch
+patch -p1 < <repo>/kernel/patches/wp12c19t_bond_release_reopen_align.patch
+make -C $K M=$K/drivers/net/bonding ARCH=arm64 \
+     CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+# drivers/net/bonding/bonding.ko
+# sha256 f684d450bb3f2853adb200fbb96e25c0836951f2f418972beafa527fbd372dac / 1,280,216 B
+patch -R -p1 < <repo>/kernel/patches/wp12c19t_bond_release_reopen_align.patch
+patch -R -p1 < <repo>/kernel/patches/wp12c19r_bond_enslave_align.patch
+cp /tmp/Module.symvers.bak $K/Module.symvers
+```
+
+> 单模块 / in-tree modpost 必须“先备份、后恢复” `Module.symvers`，构建后复核
+> `b2d2f7c8…`。旧基线 `8d6da9db…` 与 `#146` 基线 `00124fcf…` 仅作历史对照。
+
+## 7. bridge2 sentinel 补丁的去向
+
+原 `patches/0003-ros-bridge2-switch-group-16bit-sentinel.patch`（`0defc0b7…`，
+改 `net/bridge/ctl.h`/`br_private.h`）已按 2026-12-05 主代理裁定**随 bridge2 迁至
+`opros_fwdfast/modules/bridge2/patches/`**，且语义已折叠进模块源码：
+
+- `modules/bridge2/ctl.h`：`#define BR_NOSWITCH 0xffff`
+- `modules/bridge2/br_private.h`：`u16 switch_group;`
+
+内核树在 `CONFIG_BRIDGE=n` 下不再编译 `net/bridge`，该补丁不再需要应用；保留原件
+仅作 provenance。bridge2 的 6.18 源码基线与 vendor 增量见
+`opros_fwdfast/modules/bridge2/`（及 `baseline/` 历史基线）。
+
+## 8. 配置
+
+| 文件 | 用途 |
+|---|---|
+| `config/xg-040g-md-realdev.config` | **权威 defconfig = #147 精确态**（`3751ad06…`）：`CONFIG_BRIDGE=n`、`CONFIG_MACSEC=m` |
+| `config/xg-040g-md-realdev-bridge2-module.config` | #146 快照（`25e57caa…`；MACSEC 未开，仅历史对照） |
+| `config/wp12s11r7_bridge_n.diff` | `CONFIG_BRIDGE=n` 的 34 行级联变更证据 |
+
+应用：
+
+```bash
+cp <repo>/kernel/config/xg-040g-md-realdev.config .config
+```
+
+`#147` 相对 `#146` 的唯一差异是 `CONFIG_MACSEC=m`（标准 MKA 互通所需；
+`macsec.ko` = `a985c919bcc5280a61f370a0913d2b72d4b836423618387d77fd13e7fc5943dd`/
+454,456 B）。`CONFIG_BRIDGE=n` 的级联关闭与 Kconfig 可见化（0004）必须成对使用。
+
+## 9. 应用顺序（与 opros_build runbook 一致）
+
+```bash
+# 1) PONWRT 树补丁（opros_dev/upstream/ponwrt/patches/0001-…）
+cd <PONWRT> && git apply --check ... && git apply ...
+# 2) PONWRT 构建 → build_dir 内核树 K
+# 3) 平台内核 delta
+cd $K
+patch -p1 -E < <repo>/kernel/patches/0001-xg040g-md-realdev-vs-ponwrt.patch   # reduced
+patch -p1    < <repo>/kernel/patches/0001-ros-compact-link-notify.patch
+patch -p1    < <repo>/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch     # K1
+patch -p1    < <repo>/kernel/patches/0004-kconfig-bridge2-module-deps.patch
+cp <repo>/kernel/config/xg-040g-md-realdev.config .config
+# 4) make ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- Image.gz modules
+# 5) bonding.ko build-time（§6）
+```
+
+> 不再应用 `0003` sentinel：它已随 bridge2 模块化（§7）。
+
+## 10. 待证 / 遗留
+
+1. reduced 主补丁的功能等价性以“`CONFIG_BRIDGE=n` 下 net/bridge 不参与编译”为论证；
+   本波只做 dry-run，未做整内核重建比对。
+2. `#147` 的逐字节复现受 `.version`（构建计数器自增）与 UTS 时间戳影响；生产验收以
+   保存的 artifact 为准。
+3. `bridge2.ko` 的 `version=2.3`/`intree=Y` modinfo 缺失、3 个 MikroTik 私有 helper
+   的精确 ABI 等 S-1 偏差见 `opros_fwdfast/docs/campaign/bridge2_fidelity/`。
+4. `bridge2_netfilter`（官方独立 `bridge2_netfilter.ko`）尚未移植；桥 iptables
+   （非 ebtables）在 #146/#147 暂缺。
+5. `#147` 的 3 条 macsec 新导出（`macsec_get_real_dev` 等）已登记在 symvers 基线，
+   不影响既有模块 CRC。

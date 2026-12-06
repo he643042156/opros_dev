@@ -1,0 +1,24 @@
+# Build artifacts — never commit
+*.o
+*.ko
+*.a
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+*.d
+.*.d
+.tmp_versions/
+modules.order
+Module.symvers
+*.gz
+*.itb
+*.cpio
+*.log
+# Verification proofs referenced by kernel/ and upstream/ are tracked
+!kernel/patches/*.log
+!upstream/ponwrt/evidence/*.log
+__pycache__/
+*.pyc
+.cache.mk
+.tmp_*
