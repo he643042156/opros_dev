@@ -6,6 +6,7 @@
 |---|---|---|
 | `0001-xg040g-md-realdev-vs-ponwrt-full-116.patch` | `57acfd07726617f9cb59c3672546bdb1d3180e97196dc0bd4dab1b1ed6d46802`（854,306 B） | 116 文件 delta（5 A / 51 D / 60 M），**含 net/bridge 集成** |
 | `0001-files-full-116.txt` | — | full-116 逐文件清单 |
+| `0004-kconfig-bridge2-module-deps.orig.patch` | `80ac502ab83c8ba443be7f2b6e039ae8eaec1bbe3118e37aa81d29bc159a2dc4`（894 B） | 0004 原始交付件（`/tmp/...` 旧路径头；无法用 -p0/-p1 应用）。规范件 `-p1` 3/3 rc=0，位于上级目录 |
 
 ## 为什么保留
 
@@ -20,5 +21,5 @@
 ## 生产口径
 
 生产构建只用上级目录的 **reduced** 主补丁（98 文件；sha256
-`c41804be339b2f4525375b6a1ceb5ec4c0e65580f59f4c029b0e463c059e15a7`）。
-本目录文件不参与构建。
+`c41804be339b2f4525375b6a1ceb5ec4c0e65580f59f4c029b0e463c059e15a7`）与**规范化 0004**
+（`c6daef5b…`）。本目录文件不参与构建。

@@ -1,5 +1,5 @@
---- /tmp/llc_Kconfig.orig	2026-12-05 21:48:24.802038167 +0800
-+++ net/llc/Kconfig	2026-12-05 21:48:24.825038615 +0800
+--- a/net/llc/Kconfig
++++ b/net/llc/Kconfig
 @@ -1,6 +1,6 @@
  # SPDX-License-Identifier: GPL-2.0-only
  config LLC
@@ -8,8 +8,8 @@
  
  config LLC2
  	tristate "ANSI/IEEE 802.2 LLC type 2 Support"
---- /tmp/802_Kconfig.orig	2026-12-05 21:48:24.803038187 +0800
-+++ net/802/Kconfig	2026-12-05 21:48:24.826038635 +0800
+--- a/net/802/Kconfig
++++ b/net/802/Kconfig
 @@ -1,6 +1,6 @@
  # SPDX-License-Identifier: GPL-2.0-only
  config STP
@@ -18,8 +18,8 @@
  	select LLC
  
  config GARP
---- /tmp/netfilter_Kconfig.orig	2026-12-05 22:04:31.979783450 +0800
-+++ net/netfilter/Kconfig	2026-12-05 22:04:31.996783777 +0800
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
 @@ -25,7 +25,7 @@
  	tristate "Netfilter NFNETLINK interface"
  

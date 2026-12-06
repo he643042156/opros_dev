@@ -33,10 +33,11 @@
 | `patches/0001-dryrun-ponwrt-builddir.log` | 拆分前 full-116 主补丁 dry-run 证据（116/116 rc=0；历史） |
 | `patches/history/0001-xg040g-md-realdev-vs-ponwrt-full-116.patch` | 拆分前 full-116 主补丁原件（含 net/bridge 集成；仅供审计/回退） |
 | `patches/history/0001-files-full-116.txt` | full-116 逐文件清单（5 A / 51 D / 60 M） |
+| `patches/history/0004-kconfig-bridge2-module-deps.orig.patch` | 0004 原始交付件（`80ac502a…`；`/tmp/...` 旧路径头，无法用 -p0/-p1 应用；仅 provenance） |
 | `patches/history/README.md` | 历史件说明（为何保留、何时退役） |
 | `patches/0001-ros-compact-link-notify.patch` | IT-BR-02 S-1：RTM_NEWLINK/DELLINK compact link 通知（#141） |
 | `patches/0002-ros-ppp-siocgpppstats-44b.patch` | **K1 PPP ABI**：`SIOCGPPPSTATS` 44 B（Boot #43） |
-| `patches/0004-kconfig-bridge2-module-deps.patch` | `CONFIG_BRIDGE=n` 后 `LLC`/`STP`/`NETFILTER_FAMILY_BRIDGE` 可见化（Boot #49） |
+| `patches/0004-kconfig-bridge2-module-deps.patch` | `CONFIG_BRIDGE=n` 后 `LLC`/`STP`/`NETFILTER_FAMILY_BRIDGE` 可见化（Boot #49；**头已规范化为 a/b**，原交付件见 history） |
 | `patches/wp12c19r_bond_enslave_align.patch` | **build-time**：`bond_enslave` IFF_UP→`dev_close` 对齐官方 5.6.3 |
 | `patches/wp12c19t_bond_release_reopen_align.patch` | **build-time**：`__bond_release_one` 恢复从设备 IFF_UP（D-3） |
 | `patches/wp12c19r-bond-dryrun.log` | bonding 补丁 dry-run 证据 |
@@ -130,12 +131,16 @@ patch -p1 < <repo>/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch
 
 ## 4. `0004`：bridge2 模块化 Kconfig 依赖
 
-- patch sha256：`80ac502ab83c8ba443be7f2b6e039ae8eaec1bbe3118e37aa81d29bc159a2dc4`
+- patch sha256（规范件）：`c6daef5b3084f046bb8014d5ad041eff02aa3b7bd39e44ca9b1af97971053e79`
+- 原始交付件：`80ac502ab83c8ba443be7f2b6e039ae8eaec1bbe3118e37aa81d29bc159a2dc4`（保留在 `patches/history/0004-...orig.patch`）
 - 变更：`net/llc/Kconfig`、`net/802/Kconfig`、`net/netfilter/Kconfig` 各加 1 行
   prompt，使 `LLC=y`、`STP=y`、`NETFILTER_FAMILY_BRIDGE=y` 在 `CONFIG_BRIDGE=n`
   后仍可设。`bridge2.ko` 链接期需要 `llc_mac_hdr_init`、`stp_proto_register/unregister`，
   且 ebtables 需要 `NFPROTO_BRIDGE` hook family。
-- 应用：在 0001 之后、构建配置之前。
+- 头规范化：原交付件的文件头为 `--- /tmp/llc_Kconfig.orig` / `+++ net/llc/Kconfig`（混合前缀），
+  GNU patch 的 `-p0`/`-p1` 均无法定位；本仓将三个文件块的头规范化为 `--- a/<path>` /
+  `+++ b/<path>`，hunk 内容逐字节不变。规范件 `-p1` dry-run 3/3 rc=0。
+- 应用：在 0001 之后、构建配置之前（`patch -p1`）。
 
 ## 5. IT-BR-02：compact link 通知（`patches/0001-ros-compact-link-notify.patch`）
 

@@ -13,19 +13,19 @@
 |---|---:|
 | `modules/`（`en7581_fp/` 29 + `build_backend.sh`） | 30 |
 | `reference/ipq9574/`（alder_eth 36 + dts 1） | 37 |
-| `kernel/`（PATCHES 1 + config 3 + dts 7 + patches 14 + tools 1） | 26 |
+| `kernel/`（PATCHES 1 + config 3 + dts 7 + patches 15 + tools 1） | 27 |
 | `upstream/ponwrt/` | 6 |
 | `tests/wp12merge_gate/` | 33 |
 | `docs/`（notes 52 + recovery 1） | 53 |
 | 顶层（README/MANIFEST/SPLIT/.gitignore/SHA256SUMS） | 5 |
-| **合计（tracked，不含子模块工作树）** | **190** |
+| **合计（tracked 内容 + SHA256SUMS，不含子模块工作树）** | **191** |
 
 - 从单仓迁入的 tracked 内容：**180** 文件。
-- 拆分支持新增：**9** 文件（三个仓 README/MANIFEST/SPLIT/.gitignore 的本仓部分、
+- 拆分支持新增：**10** 文件（三个仓 README/MANIFEST/SPLIT/.gitignore 的本仓部分、
   `modules/build_backend.sh`、`kernel/patches/0001-dryrun-reduced.log`、
-  `kernel/patches/history/README.md`、reduced 主补丁与清单的两个副本）；
-  再加 `SHA256SUMS` = 190。
-- 内容字节数（189 个内容文件，不含 `.git` 与 `ponwrt/` 子模块）：**6,483,456 B**。
+  `kernel/patches/history/README.md`、reduced 主补丁与清单的两个副本、
+  规范化 0004）；内容文件 190，再加 `SHA256SUMS` = 191。
+- 内容字节数（190 个内容文件，不含 `.git`、`.gitmodules`、`SHA256SUMS` 与 `ponwrt/` 子模块）：**6,486,545 B**。
 
 ## 校验
 
@@ -33,7 +33,7 @@
 - 内核补丁 dry-run：
   - reduced `0001`：98/98，rc=0（`kernel/patches/0001-dryrun-reduced.log`）；
   - PONWRT 补丁：`git apply --check` 14/14（证据在 `upstream/ponwrt/evidence/`）。
-- credscan：待拆分后统一扫描（见本波回执与 `opros_build/MANIFEST.md`）。
+- credscan（2026-12-06）：**PASS** —— 高信号模式（glpat/私钥/SSH 公钥/ROS_PASSWORD/SSHPASS）与赋值型 secret 扫描 0 命中；本仓无硬编码凭据。
 
 ## 关键基线（#147）
 
