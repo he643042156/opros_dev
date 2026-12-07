@@ -1,0 +1,18 @@
+--- a/net/bridge/netfilter/ebtables.c
++++ b/net/bridge/netfilter/ebtables.c
+@@ -1620,7 +1620,14 @@
+ 		compat_uptr_t ptr;
+ 	} u;
+ 	compat_uint_t match_size;
+-	compat_uint_t data[] __aligned(__alignof__(struct compat_ebt_replace));
++	/* RouterOS 7.26 arm64 ships a 32-bit ARM (AAPCS) userspace whose
++	 * ebt_entry_match/_watcher/_target data[] member is 8-byte aligned
++	 * (header 0x28, match_size at +0x20), unlike the generic x86-32
++	 * compat model (header 0x24). REA of the official 5.6.3 ebtables.ko
++	 * (compat_do_ebt_set_ctl/compat_copy_entries) confirms 0x28/0x20.
++	 * Aligning data[] to struct ebt_entry_match makes ebt_compat_entry_
++	 * padsize() zero so vendor blobs translate 1:1. */
++	compat_uint_t data[] __aligned(__alignof__(struct ebt_entry_match));
+ };
+ 
+ /* account for possible padding between match_size and ->data */

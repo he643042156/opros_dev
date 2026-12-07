@@ -28,9 +28,9 @@ modules/en7581_fp/              # EN7581 后端最终树（29 文件，含 patch
   patches/wp12s11r4_b02_pvc_acc_frm.patch
 reference/ipq9574/alder_eth/    # IPQ9574 参考驱动（36 文件；EN7581 板不构建）
 reference/ipq9574/dts/          # IPQ9574 参考 DTS
-kernel/patches/                 # 内核树补丁（reduced 0001 + compact + K1 + 0004 + bonding）
+kernel/patches/                 # 内核树补丁（reduced 0001 + compact + K1 + 0004/0005/0006 + bonding）
 kernel/patches/history/         # full-116 主补丁历史件（审计/回退）
-kernel/config/                  # #147 defconfig + #146 快照 + bridge_n diff
+kernel/config/                  # #149 晋级 defconfig + #147 历史 + #146 快照 + bridge_n diff
 kernel/dts/                     # 板级 DTS、DTS 说明、apply_dts.py、staged 版
 kernel/tools/legacy/            # 历史 apply_kernel_support.py（存档）
 kernel/PATCHES.md               # 补丁/配置权威说明（先读）
@@ -87,9 +87,11 @@ patch -p1 -E < "$D/kernel/patches/0001-xg040g-md-realdev-vs-ponwrt.patch"
 patch -p1    < "$D/kernel/patches/0001-ros-compact-link-notify.patch"
 patch -p1    < "$D/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch"   # K1
 patch -p1    < "$D/kernel/patches/0004-kconfig-bridge2-module-deps.patch"
-cp "$D/kernel/config/xg-040g-md-realdev.config" .config
+patch -p1    < "$D/kernel/patches/0005-kconfig-bridge-netfilter-without-bridge.patch"
+patch -p1    < "$D/kernel/patches/0006-ebtables-compat-arm32-mwt-align.patch"
+cp "$D/kernel/config/xg-040g-md-realdev-k149.config" .config
 
-# 4) 构建内核（#147 时代；交付 ident 见 kernel/PATCHES.md §0）
+# 4) 构建内核（#149 晋级态；交付 ident 见 kernel/PATCHES.md §0）
 make ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- -j"$(nproc)" Image.gz modules
 ```
 
@@ -131,16 +133,17 @@ make -C "$K" M="$D/tests/wp12merge_gate" \
 `COMMON` 指向 `opros_fwdfast/modules`（`switch_work_c6/switch.h`、`include/` 与三个
 provider 的 `Module.symvers`）。`opros_build/harness/gate/run_gate.sh` 是薄封装。
 
-## 6. 关键事实（#147 时代）
+## 6. 关键事实（#149 晋级，Boot #55 PASS）
 
 | 项 | 值 |
 |---|---|
-| defconfig | `3751ad06…`（`CONFIG_BRIDGE=n`、`CONFIG_MACSEC=m`） |
-| `Module.symvers` | `b2d2f7c8…` / 565,219 B（构建后必须恢复并复核） |
-| `Image.gz` #147 | `1d9d8c86…` / 17,089,243 B |
-| bridge2 | `opros_fwdfast/modules/bridge2/`；`bridge2.ko=1937f186…`；导出面 21/21 对齐官方 `e492c37e…` |
-| macsec | `CONFIG_MACSEC=m`；`macsec.ko=a985c919…`/454,456 B |
-| PPP K1 | `0002-…`；`ppp_generic.ko=6f9851ac…`/556,816 B |
+| defconfig | `0e24335f…`（#147 + `CONFIG_BRIDGE_NETFILTER=y`/`NETFILTER_XT_MATCH_PHYSDEV=y`） |
+| `Module.symvers` | `b2d2f7c8…` / 565,219 B（#149 未变；构建后必须恢复并复核） |
+| `Image.gz` #149 | `5402b2ba…` / 17,088,104 B |
+| bridge2 | `opros_fwdfast/modules/bridge2/`；`bridge2.ko=adfb1157…`；导出面 21/21 对齐官方 `e492c37e…` |
+| bridge2_netfilter | `opros_fwdfast/modules/bridge2_netfilter/`；`bridge2_netfilter.ko=630e0878…`/250,736 B |
+| macsec | `CONFIG_MACSEC=m`；`macsec.ko=dac722de…`/455,920 B |
+| PPP K1 | `0002-…`；`ppp_generic.ko=91213492…`/558,360 B |
 
 ## 7. 外部输入（不包含）
 

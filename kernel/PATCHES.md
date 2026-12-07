@@ -3,18 +3,23 @@
 - 拆分来源：`opros_fwdfast` @ `f4effb48cfad41d19df95ddbe3e22346037aa5bc`（2026-12-06）。
 - 设计依据：`wp12s11r6_split_design.md`（sha `cafb2db4…`）§2.2、§5.2、§5.3；本文件按
   **拆分后当前现实**重写（bridge2 已是独立模块，主补丁已移除 net/bridge 集成）。
-- 当前内核口径：**6.18.60 `#147`**（Boot #50/#51 生产内核，`CONFIG_BRIDGE=n`，
-  `CONFIG_MACSEC=m`）。
+- 当前内核口径：**6.18.60 `#149`**（Boot #55 真机晋级 PASS，2026-12-07；
+  `CONFIG_BRIDGE=n`、`CONFIG_BRIDGE_NETFILTER=y`、`CONFIG_MACSEC=m`）。
+  `#149` = `#147` 内核源码 + `config/xg-040g-md-realdev-k149.config` + 补丁 `0005`/`0006`；
+  `#147` 保留为历史基线。
 
-## 0. 当前基线身份（2026-12-06）
+## 0. 当前基线身份（2026-12-07，#149 晋级）
 
 | 项 | 值 |
 |---|---|
-| 内核版本 | 6.18.60，banner `#147 SMP Sat Dec  5 23:41:18 CST 2026`（`.version=147`） |
-| `Image.gz` | sha256 `1d9d8c86f71ce388c4511e8d8bf58f4e6eda9c73440a627c724d943cc1dc25a5` / 17,089,243 B |
+| 内核版本（当前） | 6.18.60，banner `#149 SMP Mon Dec  7 10:11:46 CST 2026`（`.version=149`） |
+| `Image.gz` #149 | sha256 `5402b2baef0a377be21e0d56fc92d52a3ca6ef359882dc9f3978b6ee91f651ea` / 17,088,104 B |
+| `.config` #149（= 晋级 defconfig） | sha256 `0e24335f99e5b4e3c76962b1022ff535640b03cfb6aced24eb2f67d60090bc78` / `config/xg-040g-md-realdev-k149.config`（相对 #147 仅 +2 行） |
+| 内核版本（历史 `#147`） | 6.18.60，banner `#147 SMP Sat Dec  5 23:41:18 CST 2026`（`.version=147`） |
+| `Image.gz` #147 | sha256 `1d9d8c86f71ce388c4511e8d8bf58f4e6eda9c73440a627c724d943cc1dc25a5` / 17,089,243 B |
 | `System.map` | sha256 `1e99dc1cca91ec4af6937c58974658c887a4116867d94e4394c6cec2de279d56` / 2,970,103 B |
-| `.config`（= 交付 defconfig） | sha256 `3751ad06a53c52f20f7953f4f01ff6eab583a14e091d52a9a4b6ff4e4e5a76d1` / 134,126 B |
-| `Module.symvers` | sha256 `b2d2f7c81da1dc42e8ec57c07081a56504f136dcf1211a874a24f853e3b2754b` / 565,219 B |
+| `.config` #147（历史 defconfig） | sha256 `3751ad06a53c52f20f7953f4f01ff6eab583a14e091d52a9a4b6ff4e4e5a76d1` / 134,126 B |
+| `Module.symvers`（#149 未变） | sha256 `b2d2f7c81da1dc42e8ec57c07081a56504f136dcf1211a874a24f853e3b2754b` / 565,219 B |
 | 上一内核 `#146` | `Image.gz` `b73a1054b89991d22531066a2ed8c62d068a704830e765525d7b52f78ea2c8b3` / 17,088,750 B；symvers `00124fcfb2ab4d3896b38c84c1b10723ad74e3ba3fd2828a9a6f2a677a4b6c2a` |
 | 更早 `#142` | `Image.gz` `44b7a4143a546c7077d7716609a51577f5a9fb7f89d8b3edf6553070e424c74e` / 17,210,099 B |
 | 可回退 `#141` | `Image.gz` `6b8e4630bafb55866d84892e691b968b6c369879eb8eee0c320da38231cae007` / 17,210,142 B |
@@ -38,11 +43,14 @@
 | `patches/0001-ros-compact-link-notify.patch` | IT-BR-02 S-1：RTM_NEWLINK/DELLINK compact link 通知（#141） |
 | `patches/0002-ros-ppp-siocgpppstats-44b.patch` | **K1 PPP ABI**：`SIOCGPPPSTATS` 44 B（Boot #43） |
 | `patches/0004-kconfig-bridge2-module-deps.patch` | `CONFIG_BRIDGE=n` 后 `LLC`/`STP`/`NETFILTER_FAMILY_BRIDGE` 可见化（Boot #49；**头已规范化为 a/b**，原交付件见 history） |
+| `patches/0005-kconfig-bridge-netfilter-without-bridge.patch` | `CONFIG_BRIDGE=n` 下构建 `BRIDGE_NETFILTER`/`xt_physdev`（#149；`2ac07b9b…`） |
+| `patches/0006-ebtables-compat-arm32-mwt-align.patch` | ebtables 32 位 ARM（AAPCS）compat `data[]` 对齐修复（#149；`807ab4e3…`） |
 | `patches/wp12c19r_bond_enslave_align.patch` | **build-time**：`bond_enslave` IFF_UP→`dev_close` 对齐官方 5.6.3 |
 | `patches/wp12c19t_bond_release_reopen_align.patch` | **build-time**：`__bond_release_one` 恢复从设备 IFF_UP（D-3） |
 | `patches/wp12c19r-bond-dryrun.log` | bonding 补丁 dry-run 证据 |
 | `patches/rsync-raw-delta-list.txt` | full-116 生成前的 rsync 差异原始清单（审计） |
-| `config/xg-040g-md-realdev.config` | **#147 有效 `.config` / 交付 defconfig**（`3751ad06…`） |
+| `config/xg-040g-md-realdev-k149.config` | **#149 晋级 defconfig**（`0e24335f…`；#147 + 2 行） |
+| `config/xg-040g-md-realdev.config` | #147 有效 `.config` / 历史 defconfig（`3751ad06…`） |
 | `config/xg-040g-md-realdev-bridge2-module.config` | Boot #49 `#146` 有效 `.config` 快照（`25e57caa…`；历史） |
 | `config/wp12s11r7_bridge_n.diff` | `CONFIG_BRIDGE=n` 的 34 行级联 diff（证据） |
 | `dts/en7581-xg-040g-md-fp.dts` | 2026-12-04 权威板级 DTS（`7dca6713…`，与 realdev 树逐字节一致） |
@@ -129,7 +137,9 @@ patch -p1 < <repo>/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch
 
 两条补丁都触及 `ppp_generic.c` 的不同 hunk；先 `--dry-run` 确认顺序。
 
-## 4. `0004`：bridge2 模块化 Kconfig 依赖
+## 4. Kconfig / 兼容补丁：`0004`/`0005`/`0006`
+
+### `0004`：bridge2 模块化 Kconfig 依赖
 
 - patch sha256（规范件）：`c6daef5b3084f046bb8014d5ad041eff02aa3b7bd39e44ca9b1af97971053e79`
 - 原始交付件：`80ac502ab83c8ba443be7f2b6e039ae8eaec1bbe3118e37aa81d29bc159a2dc4`（保留在 `patches/history/0004-...orig.patch`）
@@ -141,6 +151,32 @@ patch -p1 < <repo>/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch
   GNU patch 的 `-p0`/`-p1` 均无法定位；本仓将三个文件块的头规范化为 `--- a/<path>` /
   `+++ b/<path>`，hunk 内容逐字节不变。规范件 `-p1` dry-run 3/3 rc=0。
 - 应用：在 0001 之后、构建配置之前（`patch -p1`）。
+
+### `0005`：`CONFIG_BRIDGE=n` 下构建 BRIDGE_NETFILTER 与 xt_physdev
+
+- patch sha256：`2ac07b9b2aefb9a013b54508b19e6a0bbae5768fa1eba3d7291c10552d164485`
+- 变更：`net/Kconfig` 删除 `config BRIDGE_NETFILTER` 的 `depends on BRIDGE`；
+  `net/netfilter/Kconfig` 把 `NETFILTER_XT_MATCH_PHYSDEV` 的 `depends on BRIDGE &&
+  BRIDGE_NETFILTER` 改为 `depends on BRIDGE_NETFILTER`。共 2 处，无其它 hunk。
+- 理由：官方把桥实现作为 `bridge2.ko`（`CONFIG_BRIDGE=n`），br_netfilter 钩子作为独立
+  `bridge2_netfilter.ko`；`net/Makefile` 仅在 `CONFIG_BRIDGE` 设置时进入 `net/bridge`，
+  故 `CONFIG_BRIDGE_NETFILTER=y` 不会拉入内建 br_netfilter。
+- 回滚：`patch -p1 -R < this file`（或恢复两个 Kconfig 文件）。
+- 验证：#149 全量构建 rc=0；`bridge2_netfilter.ko` 依赖解析 41/41；Boot #55 真机 PASS。
+
+### `0006`：ebtables 32 位 ARM compat 对齐
+
+- patch sha256：`807ab4e3a395910ed06dd104d63fa26114a32cb9297cb744af9ebedc25cf2bc9`
+- 变更：`net/bridge/netfilter/ebtables.c` 的 `compat_copy_entries()` 局部结构
+  `data[]` 由 `__aligned(__alignof__(struct compat_ebt_replace))` 改为
+  `__aligned(__alignof__(struct ebt_entry_match))`。
+- 理由：RouterOS 7.26 arm64 携带 32 位 ARM（AAPCS）用户态，其 `ebt_entry_match`
+  头部为 0x28 B、`match_size` 在 +0x20，而通用 x86-32 compat 模型为 0x24；
+  官方 5.6.3 `ebtables.ko` 的 `compat_do_ebt_set_ctl`/`compat_copy_entries` REA 确认 0x28/0x20。
+  对齐后 `ebt_compat_entry_padsize()` 为 0，vendor 规则 1:1 转换。
+- 验证：Boot #55 数据面 ebtables filter/nat 56/56 PASS；ebtables.ko 钉为
+  `1592813b52ba7acf0ee114cc038272ff04e37986554760a865c49c6ec833c3cc`/326,832 B。
+- 回滚：`patch -p1 -R < this file`。
 
 ## 5. IT-BR-02：compact link 通知（`patches/0001-ros-compact-link-notify.patch`）
 
@@ -194,19 +230,22 @@ cp /tmp/Module.symvers.bak $K/Module.symvers
 
 | 文件 | 用途 |
 |---|---|
-| `config/xg-040g-md-realdev.config` | **权威 defconfig = #147 精确态**（`3751ad06…`）：`CONFIG_BRIDGE=n`、`CONFIG_MACSEC=m` |
+| `config/xg-040g-md-realdev-k149.config` | **权威 defconfig = #149 晋级态**（`0e24335f…`）：#147 + `CONFIG_BRIDGE_NETFILTER=y`/`NETFILTER_XT_MATCH_PHYSDEV=y` 两行 |
+| `config/xg-040g-md-realdev.config` | #147 历史 defconfig（`3751ad06…`）：`CONFIG_BRIDGE=n`、`CONFIG_MACSEC=m` |
 | `config/xg-040g-md-realdev-bridge2-module.config` | #146 快照（`25e57caa…`；MACSEC 未开，仅历史对照） |
 | `config/wp12s11r7_bridge_n.diff` | `CONFIG_BRIDGE=n` 的 34 行级联变更证据 |
 
 应用：
 
 ```bash
-cp <repo>/kernel/config/xg-040g-md-realdev.config .config
+cp <repo>/kernel/config/xg-040g-md-realdev-k149.config .config
 ```
 
-`#147` 相对 `#146` 的唯一差异是 `CONFIG_MACSEC=m`（标准 MKA 互通所需；
-`macsec.ko` = `a985c919bcc5280a61f370a0913d2b72d4b836423618387d77fd13e7fc5943dd`/
-454,456 B）。`CONFIG_BRIDGE=n` 的级联关闭与 Kconfig 可见化（0004）必须成对使用。
+`#149` 相对 `#147` 的配置差异仅 2 行（`CONFIG_BRIDGE_NETFILTER=y`、
+`NETFILTER_XT_MATCH_PHYSDEV=y`），配合 `0005` 在 `CONFIG_BRIDGE=n` 下构建
+`bridge2_netfilter.ko`/`xt_physdev.ko`。`#147` 相对 `#146` 的唯一差异是
+`CONFIG_MACSEC=m`（标准 MKA 互通所需；`macsec.ko` #149 = `dac722de…`/455,920 B）。
+`CONFIG_BRIDGE=n` 的级联关闭与 Kconfig 可见化（0004/0005）必须成对使用。
 
 ## 9. 应用顺序（与 opros_build runbook 一致）
 
@@ -220,7 +259,9 @@ patch -p1 -E < <repo>/kernel/patches/0001-xg040g-md-realdev-vs-ponwrt.patch   # 
 patch -p1    < <repo>/kernel/patches/0001-ros-compact-link-notify.patch
 patch -p1    < <repo>/kernel/patches/0002-ros-ppp-siocgpppstats-44b.patch     # K1
 patch -p1    < <repo>/kernel/patches/0004-kconfig-bridge2-module-deps.patch
-cp <repo>/kernel/config/xg-040g-md-realdev.config .config
+patch -p1    < <repo>/kernel/patches/0005-kconfig-bridge-netfilter-without-bridge.patch
+patch -p1    < <repo>/kernel/patches/0006-ebtables-compat-arm32-mwt-align.patch
+cp <repo>/kernel/config/xg-040g-md-realdev-k149.config .config   # #149 晋级态
 # 4) make ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- Image.gz modules
 # 5) bonding.ko build-time（§6）
 ```
@@ -231,11 +272,12 @@ cp <repo>/kernel/config/xg-040g-md-realdev.config .config
 
 1. reduced 主补丁的功能等价性以“`CONFIG_BRIDGE=n` 下 net/bridge 不参与编译”为论证；
    本波只做 dry-run，未做整内核重建比对。
-2. `#147` 的逐字节复现受 `.version`（构建计数器自增）与 UTS 时间戳影响；生产验收以
+2. `#149`/`#147` 的逐字节复现受 `.version`（构建计数器自增）与 UTS 时间戳影响；生产验收以
    保存的 artifact 为准。
 3. `bridge2.ko` 的 `version=2.3`/`intree=Y` modinfo 缺失、3 个 MikroTik 私有 helper
    的精确 ABI 等 S-1 偏差见 `opros_fwdfast/docs/campaign/bridge2_fidelity/`。
-4. `bridge2_netfilter`（官方独立 `bridge2_netfilter.ko`）尚未移植；桥 iptables
-   （非 ebtables）在 #146/#147 暂缺。
+4. `bridge2_netfilter` 已在 wp12s11r14 移植到 `opros_fwdfast/modules/bridge2_netfilter/`；
+   #149 Boot #55 真机数据面 56/56 PASS（含桥 iptables/xt_physdev/ebtables），
+   证据见 `opros_build/docs/board/reports/board36_wp12s11r14_wave5b/`。
 5. `#147` 的 3 条 macsec 新导出（`macsec_get_real_dev` 等）已登记在 symvers 基线，
    不影响既有模块 CRC。

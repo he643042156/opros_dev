@@ -13,19 +13,32 @@
 |---|---:|
 | `modules/`（`en7581_fp/` 29 + `build_backend.sh`） | 30 |
 | `reference/ipq9574/`（alder_eth 36 + dts 1） | 37 |
-| `kernel/`（PATCHES 1 + config 3 + dts 7 + patches 15 + tools 1） | 27 |
+| `kernel/`（PATCHES 1 + config 4 + dts 7 + patches 17 + tools 1） | 30 |
 | `upstream/ponwrt/` | 6 |
 | `tests/wp12merge_gate/` | 33 |
-| `docs/`（notes 52 + recovery 1） | 53 |
+| `docs/`（notes 53 + recovery 2） | 55 |
 | 顶层（README/MANIFEST/SPLIT/.gitignore/SHA256SUMS） | 5 |
-| **合计（tracked 内容 + SHA256SUMS，不含子模块工作树）** | **191** |
+| **合计（tracked 内容 + SHA256SUMS，不含子模块工作树）** | **196** |
 
 - 从单仓迁入的 tracked 内容：**180** 文件。
 - 拆分支持新增：**10** 文件（三个仓 README/MANIFEST/SPLIT/.gitignore 的本仓部分、
   `modules/build_backend.sh`、`kernel/patches/0001-dryrun-reduced.log`、
   `kernel/patches/history/README.md`、reduced 主补丁与清单的两个副本、
   规范化 0004）；内容文件 190，再加 `SHA256SUMS` = 191。
-- 内容字节数（190 个内容文件，不含 `.git`、`.gitmodules`、`SHA256SUMS` 与 `ponwrt/` 子模块）：**6,486,545 B**。
+- 内容字节数（195 个内容文件，不含 `.git`、`.gitmodules`、`SHA256SUMS` 与 `ponwrt/` 子模块）：**6,672,366 B**。
+
+## 最近变更（2026-12-07 wp12s11r14 / 内核 #149 晋级）
+
+- **内核 #149 晋级**：`config/xg-040g-md-realdev-k149.config`（`0e24335f…`，相对 #147 仅 +2 行）；
+  `Image.gz 5402b2ba…`/17,088,104 B；`Module.symvers` 维持 `b2d2f7c8…`（导出面零变化）。
+- **补丁 0005**（`2ac07b9b…`）：`net/Kconfig` 的 `BRIDGE_NETFILTER` 去掉 `depends on BRIDGE`；
+  `net/netfilter/Kconfig` 的 `NETFILTER_XT_MATCH_PHYSDEV` 改为 `depends on BRIDGE_NETFILTER`。
+- **补丁 0006**（`807ab4e3…`）：`ebtables.c` compat `data[]` 按 ARM AAPCS `ebt_entry_match`
+  对齐（官方 5.6.3 REA 0x28/0x20），vendor ebtables blob 1:1 转换。
+- **验收**：Boot #55（kernel #149 `5402b2ba…`）真机 PASS（G1 28/28、数据面 56/56、
+  spot 13/13、ovpn 18/18）；证据在 `opros_build/docs/board/reports/board36_wp12s11r14_wave5b/`。
+- **报告**：`docs/notes/kernel/wp12s11r14_kernel149_build.md`（`79935bbf…`）、
+  `docs/recovery/wp12s11r14_ebtables_datapath.md`（`09045821…`）。
 
 ## 校验
 
@@ -35,15 +48,17 @@
   - PONWRT 补丁：`git apply --check` 14/14（证据在 `upstream/ponwrt/evidence/`）。
 - credscan（2026-12-06）：**PASS** —— 高信号模式（glpat/私钥/SSH 公钥/ROS_PASSWORD/SSHPASS）与赋值型 secret 扫描 0 命中；本仓无硬编码凭据。
 
-## 关键基线（#147）
+## 关键基线（#149 晋级，Boot #55 PASS）
 
 | 项 | 值 |
 |---|---|
-| defconfig | `3751ad06a53c52f20f7953f4f01ff6eab583a14e091d52a9a4b6ff4e4e5a76d1` |
-| `Module.symvers` | `b2d2f7c81da1dc42e8ec57c07081a56504f136dcf1211a874a24f853e3b2754b` |
-| `Image.gz` | `1d9d8c86f71ce388c4511e8d8bf58f4e6eda9c73440a627c724d943cc1dc25a5` |
-| K1 `ppp_generic.ko` | `6f9851ace2f1bc3a6c1c304cbcb1c8f1e8c4cd65a20e991859981829695420cb` |
-| `en7581_fp.ko` | `9b87d899dc4f8bf8e383cb7db14ea0dd5f8aa4edf1cc3c73599b973f1eaa6450` |
+| defconfig #149 | `0e24335f99e5b4e3c76962b1022ff535640b03cfb6aced24eb2f67d60090bc78` |
+| `Module.symvers`（未变） | `b2d2f7c81da1dc42e8ec57c07081a56504f136dcf1211a874a24f853e3b2754b` |
+| `Image.gz` #149 | `5402b2baef0a377be21e0d56fc92d52a3ca6ef359882dc9f3978b6ee91f651ea` / 17,088,104 B |
+| 补丁 0005 | `2ac07b9b2aefb9a013b54508b19e6a0bbae5768fa1eba3d7291c10552d164485` |
+| 补丁 0006 | `807ab4e3a395910ed06dd104d63fa26114a32cb9297cb744af9ebedc25cf2bc9` |
+| K1 `ppp_generic.ko` #149 | `912134929a6c73fed4e577dca6b76e984c8896b30109a61d193c7ccc78195bf1` / 558,360 B |
+| `en7581_fp.ko` #149 | `5718d9c4432f1ab9d2e3738d346962ea751f24326173ec2b5592de0d95a52091` / 1,360,416 B |
 
 ## 拆分落点摘要
 

@@ -1,0 +1,33 @@
+From: XG-040G-MD fwdfast project <dev@localhost>
+Subject: [PATCH] kconfig: build BRIDGE_NETFILTER/xt_physdev with CONFIG_BRIDGE=n
+
+The router ships its bridge implementation as the out-of-tree bridge2.ko
+(CONFIG_BRIDGE=n) and will ship the br_netfilter hooks as a separate
+bridge2_netfilter.ko. Enable the bridge-nf skb_ext slot and the physdev
+match without pulling in the in-tree bridge. net/Makefile only descends
+into net/bridge when CONFIG_BRIDGE is set, so CONFIG_BRIDGE_NETFILTER=y
+builds no in-tree br_netfilter objects.
+
+Rollback: patch -p1 -R < this file (or restore both Kconfig files).
+---
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -239,7 +239,6 @@
+ 
+ config BRIDGE_NETFILTER
+ 	tristate "Bridged IP/ARP packets filtering"
+-	depends on BRIDGE
+ 	depends on NETFILTER && INET
+ 	depends on NETFILTER_ADVANCED
+ 	select NETFILTER_FAMILY_BRIDGE
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -1515,7 +1515,7 @@
+ 
+ config NETFILTER_XT_MATCH_PHYSDEV
+ 	tristate '"physdev" match support'
+-	depends on BRIDGE && BRIDGE_NETFILTER
++	depends on BRIDGE_NETFILTER
+ 	depends on NETFILTER_ADVANCED
+ 	help
+ 	  Physdev packet matching matches against the physical bridge ports
