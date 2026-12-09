@@ -19,10 +19,11 @@
 #include "en7581_fp.h"
 
 /*
- * Phase 1 owns QDMA0 only (LAN).  QDMA1 is the PON block and belongs to
- * WP8; en7581_qdma_init() deliberately leaves it un-programmed.
+ * QDMA0 is the LAN block; QDMA1 is the PON block (Phase B).  The engine is
+ * parameterised by this id (en7581_qdma_init_one/start_one/stop_one).
  */
 #define EN7581_QDMA0			0
+#define EN7581_QDMA1			1
 
 /*
  * Four CPU-affine TX rings feed the four master queues of the frozen

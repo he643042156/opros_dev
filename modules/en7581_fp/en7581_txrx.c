@@ -367,6 +367,19 @@ int en7581_qdma_rx_process(struct en7581_rx_ring *rx, int budget)
 		}
 
 		/*
+		 * Phase B: QDMA1 is the PON engine.  Its frames are classified
+		 * and delivered by en7581_pon_rx_desc() (control -> rx_control,
+		 * data -> napi_gro_receive); PON error bits are counted, not
+		 * dropped, matching the airoha_qdma_rx_process() PON branch.
+		 */
+		if (q == &fp->qdma[EN7581_QDMA1]) {
+			en7581_pon_rx_desc(fp, q, qid, base,
+					   FIELD_GET(QDMA_DESC_LEN_MASK, ctrl),
+					   ctrl, msg0, msg1);
+			continue;
+		}
+
+		/*
 		 * Scatter-gather is disabled on every ring, so an oversized
 		 * frame is reported as an overflow DROP instead of being
 		 * split into descriptors the one-frame-per-slot mover would
@@ -499,6 +512,8 @@ int en7581_qdma_tx_process(struct en7581_tx_irq *irq, int budget)
 		u32 val, ctrl;
 		unsigned int qid, idx;
 		u8 port;
+		u16 blen;
+		bool pon, hw_drop;
 
 		val = READ_ONCE(irq->q[head]);
 		dma_rmb();
@@ -545,7 +560,10 @@ int en7581_qdma_tx_process(struct en7581_tx_irq *irq, int budget)
 			continue;
 		}
 		port = b->port;
-		if (ctrl & QDMA_DESC_DROP_MASK)
+		pon = b->pon;
+		blen = b->len;
+		hw_drop = !!(ctrl & QDMA_DESC_DROP_MASK);
+		if (hw_drop)
 			st->tx_hw_drops[qid]++;
 
 		en7581_qdma_tx_release(q, qid, idx);
@@ -556,6 +574,21 @@ int en7581_qdma_tx_process(struct en7581_tx_irq *irq, int budget)
 		st->tx_completed[qid]++;
 		if (port != EN7581_TX_PORT_UNACCOUNTED)
 			counts[qid]++;
+
+		/*
+		 * Phase B: PON frames complete on the same TX-IRQ queues.
+		 * Account them in the provider's datapath snapshot; they
+		 * never push a switch.ko mac tx-ring slot (port marker is
+		 * EN7581_TX_PORT_UNACCOUNTED).
+		 */
+		if (pon && q->fp) {
+			atomic64_inc(&q->fp->pon.stats.tx_packets_completed);
+			atomic64_add(blen,
+				     &q->fp->pon.stats.tx_bytes_completed);
+			if (hw_drop)
+				atomic64_inc(&q->fp->pon.stats
+						     .tx_packets_hw_dropped);
+		}
 	}
 
 	if (mac) {

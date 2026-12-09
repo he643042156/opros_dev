@@ -72,3 +72,20 @@
 | `harness/gate/` | `tests/wp12merge_gate/`（D5） | 33 |
 | `docs/notes/`（平台部分） | `docs/notes/` | 52 |
 | `docs/recovery/wp12s11r9_macsec_impl.md` | `docs/recovery/` | 1 |
+
+## 最近变更（2026-12-09 PON Phase B 源码入库）
+
+- **PON Phase B 内核契约**（canonical `$R/en7581_fp_work_lag` 逐字节同步）：
+  `modules/en7581_fp/en7581_pon.c`（新增；provider 7 函数契约、flow 表、RCU 发布）、
+  `en7581_qdma.c/h`（QDMA1）、`en7581_txrx.c`、`en7581_dp.c`、`en7581_main.c`、
+  `en7581_fp.h`；`Makefile` 增加 `en7581_pon.o` 与 `-I$(src)/../pon_provider`（多仓布局
+  仍用 `COMMON=opros_fwdfast/modules`）。
+- **共享契约头**：`modules/pon_provider/airoha-pon-provider.h`
+  （`en7581_pon_provider_ops`，与树外 `airoha-xpon` 共享）。
+- **验收**：内核 #149 固定；PON 数据面经 `en7581_fp` provider 在 Boot #59–#67 逐步
+  PASS（DT-parity、官方 CLI 路径、WinBox 呈现层 W10–W14）。板级证据归档于
+  `opros_build/docs/board/reports/board37..board49_*`；campaign 报告、provider 源与
+  JG 资产归档于 `opros_build/docs/campaign/pon_campaign_20261207/`。
+- **凭据纪律（PON R10）**：本次入库前对全部新内容与未推送历史区间做凭据扫描；
+  opros_build 未推送历史中 `cdfd328` 的两份测试 PKI 导入 JSON 已通过历史重写清除
+  （本地备份 ref 仅存于服务器，永不推送）。

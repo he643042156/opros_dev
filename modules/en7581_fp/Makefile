@@ -10,6 +10,7 @@
 #	WP3 movers: en7581_txrx en7581_stats
 #	WP4 GSW:    en7581_gsw en7581_switch_ops
 #	WP5 dp/phy: en7581_dp en7581_phy
+# Phase B PON: en7581_pon (contract header in ../pon_provider)
 obj-m := en7581_fp.o
 
 en7581_fp-y := en7581_main.o en7581_dts.o en7581_hw.o \
@@ -17,10 +18,12 @@ en7581_fp-y := en7581_main.o en7581_dts.o en7581_hw.o \
                en7581_qdma.o en7581_ring.o \
                en7581_txrx.o en7581_stats.o \
                en7581_gsw.o en7581_switch_ops.o \
-               en7581_dp.o en7581_phy.o
+               en7581_dp.o en7581_phy.o en7581_pon.o
 
 # switch.h comes from opros_fwdfast/modules/switch_work_c6; fwdfast.h from
 # opros_fwdfast/modules/include.  In the opros_build submodule layout this is
 # opros_build/opros_dev/modules/en7581_fp -> ../../../opros_fwdfast/modules.
 COMMON ?= $(src)/../../../opros_fwdfast/modules
-ccflags-y := -I$(src) -I$(COMMON)/switch_work_c6 -I$(COMMON)/include
+# pon_provider carries the shared en7581_pon_provider_ops contract header.
+ccflags-y := -I$(src) -I$(COMMON)/switch_work_c6 -I$(COMMON)/include \
+             -I$(src)/../pon_provider

@@ -391,6 +391,9 @@ void en7581_update_fp_stats(struct switch_mac *mac)
 	for (i = 0; i < ARRAY_SIZE(fp->eth_gdm); i++)
 		if (fp->eth_gdm[i])
 			fast_path_update_stats(fp->eth_gdm[i]);
+	/* Phase B: keep the PON netdev on packet_hook's fast TX selection. */
+	if (fp->pon_dev)
+		fast_path_update_stats(fp->pon_dev);
 }
 
 /* -------------------------------------------------------------- probe */
@@ -471,6 +474,8 @@ static int en7581_probe(struct platform_device *pdev)
 	mutex_init(&fp->lock);
 	spin_lock_init(&fp->gsw_lock);
 	spin_lock_init(&fp->mdio_lock);
+	/* Phase B: PON provider state (flow lock, RCU table, publication). */
+	en7581_pon_init(fp);
 	platform_set_drvdata(pdev, fp);
 	en7581_fp = fp;
 
@@ -638,6 +643,7 @@ static int en7581_probe(struct platform_device *pdev)
 err_dp:
 	en7581_phy_cleanup(fp);
 	en7581_dp_cleanup(fp);
+	en7581_pon_cleanup(fp);
 
 	/*
 	 * WP7e: switch_stop() unregisters the switchdev blocking notifier,
@@ -739,6 +745,11 @@ static void en7581_remove(struct platform_device *pdev)
 	if (master && registered)
 		unregister_netdevice(master);
 	rtnl_unlock();
+
+	/* Phase B: drop the PON flow table and provider pointers after eth5
+	 * is gone (xpon has already unregistered or is prevented by the
+	 * module dependency ordering). */
+	en7581_pon_cleanup(fp);
 
 	if (master)
 		free_netdev(master);

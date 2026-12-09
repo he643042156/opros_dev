@@ -62,6 +62,7 @@ struct en7581_qdma_priv {
 	unsigned int		id;
 	bool			initialized;
 	bool			started;
+	struct net_device	*napi_dev;	/* one dummy dev per engine */
 	struct en7581_qdma_irq	banks[EN7581_NUM_IRQ_BANKS];
 };
 
@@ -91,15 +92,23 @@ en7581_qdma_priv(const struct en7581_qdma *q)
  * foundation's per-instance slot instead of introducing hidden global
  * state.
  */
-static struct net_device *en7581_qdma_napi_dev(const struct en7581_fp *fp)
+static struct net_device *en7581_qdma_napi_dev(const struct en7581_qdma *q)
 {
-	return (struct net_device *)(void *)fp->napi_node;
+	struct en7581_qdma_priv *priv = en7581_qdma_priv(q);
+
+	return priv ? priv->napi_dev : NULL;
 }
 
-static void en7581_qdma_set_napi_dev(struct en7581_fp *fp,
+static void en7581_qdma_set_napi_dev(struct en7581_qdma *q,
 				     struct net_device *dev)
 {
-	fp->napi_node = (struct device_node *)(void *)dev;
+	struct en7581_qdma_priv *priv = en7581_qdma_priv(q);
+
+	if (priv)
+		priv->napi_dev = dev;
+	/* Keep the frozen per-instance slot populated for QDMA0 only. */
+	if (q && q->fp && q == &q->fp->qdma[EN7581_QDMA0])
+		q->fp->napi_node = (struct device_node *)(void *)dev;
 }
 
 /* --------------------------------------------------------- irq masks */
@@ -181,7 +190,9 @@ static void en7581_qdma_tx_irq_reset(struct en7581_qdma *q, unsigned int id)
 	status = en7581_qdma_rr(q, REG_IRQ_STATUS(id));
 	if (FIELD_GET(IRQ_ENTRY_LEN_MASK, status))
 		dev_warn_once(q->fp->dev,
-			      "QDMA0 TX IRQ queue %u did not drain\n", id);
+			      "QDMA%u TX IRQ queue %u did not drain\n",
+				      en7581_qdma_priv(q) ? en7581_qdma_priv(q)->id : 0,
+				      id);
 
 	if (irq->q)
 		memset(irq->q, 0xff, irq->size * sizeof(*irq->q));
@@ -500,7 +511,7 @@ static int en7581_qdma_hw_init(struct en7581_qdma *q)
 
 /* ---------------------------------------------------- engine lifecycle */
 
-int en7581_qdma_init(struct en7581_fp *fp)
+int en7581_qdma_init_one(struct en7581_fp *fp, unsigned int id)
 {
 	struct en7581_qdma *q;
 	struct en7581_qdma_priv *priv;
@@ -508,15 +519,15 @@ int en7581_qdma_init(struct en7581_fp *fp)
 	unsigned int i;
 	int err;
 
-	if (!fp || !fp->qdma_base[EN7581_QDMA0])
+	if (!fp || id >= EN7581_NUM_QDMA || !fp->qdma_base[id])
 		return -ENODEV;
 
-	q = &fp->qdma[EN7581_QDMA0];
+	q = &fp->qdma[id];
 	if (q->fp)
 		return -EBUSY;
 
 	q->fp = fp;
-	q->base = fp->qdma_base[EN7581_QDMA0];
+	q->base = fp->qdma_base[id];
 
 	priv = en7581_qdma_priv(q);
 	if (!priv)
@@ -524,7 +535,7 @@ int en7581_qdma_init(struct en7581_fp *fp)
 
 	memset(priv, 0, sizeof(*priv));
 	priv->qdma = q;
-	priv->id = EN7581_QDMA0;
+	priv->id = id;
 	priv->initialized = true;
 
 	napi_dev = alloc_netdev_dummy(0);
@@ -534,9 +545,10 @@ int en7581_qdma_init(struct en7581_fp *fp)
 	}
 	/* Enable threaded NAPI by default, like upstream. */
 	napi_dev->threaded = true;
-	strscpy(napi_dev->name, EN7581_QDMA_NAPI_NAME,
+	strscpy(napi_dev->name,
+		id ? "en7581_qdma1" : EN7581_QDMA_NAPI_NAME,
 		sizeof(napi_dev->name));
-	en7581_qdma_set_napi_dev(fp, napi_dev);
+	en7581_qdma_set_napi_dev(q, napi_dev);
 
 	err = en7581_qdma_init_irq_banks(fp, q);
 	if (err)
@@ -545,8 +557,8 @@ int en7581_qdma_init(struct en7581_fp *fp)
 	for (i = 0; i < EN7581_NUM_RX_RING; i++) {
 		err = en7581_ring_init_rx(q, i, napi_dev);
 		if (err) {
-			dev_err(fp->dev, "RX ring %u init failed: %d\n", i,
-				err);
+			dev_err(fp->dev, "QDMA%u RX ring %u init failed: %d\n",
+				id, i, err);
 			goto err_cleanup;
 		}
 	}
@@ -554,8 +566,8 @@ int en7581_qdma_init(struct en7581_fp *fp)
 	for (i = 0; i < EN7581_ACTIVE_TX_RINGS; i++) {
 		err = en7581_ring_init_tx(q, i);
 		if (err) {
-			dev_err(fp->dev, "TX ring %u init failed: %d\n", i,
-				err);
+			dev_err(fp->dev, "QDMA%u TX ring %u init failed: %d\n",
+				id, i, err);
 			goto err_cleanup;
 		}
 	}
@@ -563,15 +575,16 @@ int en7581_qdma_init(struct en7581_fp *fp)
 	for (i = 0; i < EN7581_NUM_TX_IRQ; i++) {
 		err = en7581_ring_init_tx_irq(q, i, napi_dev);
 		if (err) {
-			dev_err(fp->dev, "TX IRQ queue %u init failed: %d\n",
-				i, err);
+			dev_err(fp->dev,
+				"QDMA%u TX IRQ queue %u init failed: %d\n",
+				id, i, err);
 			goto err_cleanup;
 		}
 	}
 
 	err = en7581_ring_init_hfwd(q);
 	if (err) {
-		dev_err(fp->dev, "QDMA0 LMGR init failed: %d\n", err);
+		dev_err(fp->dev, "QDMA%u LMGR init failed: %d\n", id, err);
 		goto err_cleanup;
 	}
 
@@ -580,33 +593,63 @@ int en7581_qdma_init(struct en7581_fp *fp)
 		goto err_cleanup;
 
 	dev_dbg(fp->dev,
-		"QDMA0 ready: %u RX rings, %u TX rings, TX-IRQ queues %u/%u\n",
-		EN7581_NUM_RX_RING, EN7581_ACTIVE_TX_RINGS,
+		"QDMA%u ready: %u RX rings, %u TX rings, TX-IRQ queues %u/%u\n",
+		id, EN7581_NUM_RX_RING, EN7581_ACTIVE_TX_RINGS,
 		EN7581_IRQ_QUEUE_LEN(0), EN7581_IRQ_QUEUE_LEN(1));
 
 	return 0;
 
 err_cleanup:
-	en7581_qdma_cleanup(fp);
+	en7581_qdma_cleanup_one(fp, id);
 	return err;
 }
 
-void en7581_qdma_cleanup(struct en7581_fp *fp)
+int en7581_qdma_init(struct en7581_fp *fp)
+{
+	int ret;
+
+	ret = en7581_qdma_init_one(fp, EN7581_QDMA0);
+	if (ret)
+		return ret;
+
+	/*
+	 * Phase B: the PON engine exists only when the DT marks GDM2 as an
+	 * airoha,pon-data-path node.  A QDMA1 failure must not take the LAN
+	 * fast path down: report it and leave the provider unready so
+	 * airoha-xpon returns -EPROBE_DEFER instead of binding a
+	 * half-initialised engine.
+	 */
+	if (fp->gdm[EN7581_GDM2_IDX - 1].present &&
+	    fp->gdm[EN7581_GDM2_IDX - 1].pon) {
+		ret = en7581_qdma_init_one(fp, EN7581_QDMA1);
+		if (ret) {
+			dev_err(fp->dev,
+				"QDMA1 (PON) init failed: %d; PON stays disabled\n",
+				ret);
+			return 0;
+		}
+		set_bit(EN7581_STATE_PON_QDMA, &fp->state);
+	}
+
+	return 0;
+}
+
+void en7581_qdma_cleanup_one(struct en7581_fp *fp, unsigned int id)
 {
 	struct en7581_qdma *q;
 	struct en7581_qdma_priv *priv;
 	struct net_device *napi_dev;
 	unsigned int i;
 
-	if (!fp)
+	if (!fp || id >= EN7581_NUM_QDMA)
 		return;
 
-	q = &fp->qdma[EN7581_QDMA0];
+	q = &fp->qdma[id];
 	priv = en7581_qdma_priv(q);
 	if (!priv || !priv->initialized)
 		return;
 
-	en7581_qdma_stop(fp);
+	en7581_qdma_stop_one(fp, id);
 
 	for (i = 0; i < EN7581_NUM_RX_RING; i++) {
 		if (!q->rx[i].napi_added)
@@ -628,10 +671,10 @@ void en7581_qdma_cleanup(struct en7581_fp *fp)
 	for (i = 0; i < EN7581_ACTIVE_TX_RINGS; i++)
 		en7581_qdma_tx_drain(q, i);
 
-	napi_dev = en7581_qdma_napi_dev(fp);
+	napi_dev = en7581_qdma_napi_dev(q);
 	if (napi_dev) {
 		free_netdev(napi_dev);
-		en7581_qdma_set_napi_dev(fp, NULL);
+		en7581_qdma_set_napi_dev(q, NULL);
 	}
 
 	memset(q->rx, 0, sizeof(q->rx));
@@ -646,23 +689,27 @@ void en7581_qdma_cleanup(struct en7581_fp *fp)
 	q->fp = NULL;
 }
 
-/*
- * Master-open entry point.  Order: ring fill first, then NAPI enable, then
- * the interrupt masks and finally DMA, so no completion can be scheduled
- * before the rings are posted and the NAPI instances are live.  The ring
- * fill must happen after skb_bin_request() (foundation master open calls it
- * first).
- */
-int en7581_qdma_start(struct en7581_fp *fp)
+void en7581_qdma_cleanup(struct en7581_fp *fp)
+{
+	if (!fp)
+		return;
+
+	/* Tear the PON engine down first; QDMA0 owns the LAN data path. */
+	en7581_qdma_cleanup_one(fp, EN7581_QDMA1);
+	clear_bit(EN7581_STATE_PON_QDMA, &fp->state);
+	en7581_qdma_cleanup_one(fp, EN7581_QDMA0);
+}
+
+int en7581_qdma_start_one(struct en7581_fp *fp, unsigned int id)
 {
 	struct en7581_qdma *q;
 	struct en7581_qdma_priv *priv;
 	unsigned int i;
 
-	if (!fp)
+	if (!fp || id >= EN7581_NUM_QDMA)
 		return -ENODEV;
 
-	q = &fp->qdma[EN7581_QDMA0];
+	q = &fp->qdma[id];
 	priv = en7581_qdma_priv(q);
 	if (!priv || !priv->initialized)
 		return -ENODEV;
@@ -672,8 +719,8 @@ int en7581_qdma_start(struct en7581_fp *fp)
 	/*
 	 * Fill the rings before the NAPI instances become live; upstream
 	 * fills them during probe, before airoha_qdma_start_napi().  The
-	 * buffer class was requested by the foundation master open before
-	 * this call.
+	 * buffer class was requested by the caller (master open for QDMA0,
+	 * en7581_pon_open() for QDMA1) before this call.
 	 */
 	for (i = 0; i < EN7581_NUM_RX_RING; i++) {
 		if (!q->rx[i].ndesc)
@@ -720,20 +767,18 @@ int en7581_qdma_start(struct en7581_fp *fp)
 
 	/* One ring-0 slot is always posted first; report the usable size. */
 	dev_info(fp->dev,
-		 "QDMA0 started: %u RX rings, %u TX rings, RX slot capacity %u B\n",
-		 EN7581_NUM_RX_RING, EN7581_ACTIVE_TX_RINGS,
+		 "QDMA%u started: %u RX rings, %u TX rings, RX slot capacity %u B\n",
+		 id, EN7581_NUM_RX_RING, EN7581_ACTIVE_TX_RINGS,
 		 q->rx[0].bufs[0].base ? q->rx[0].bufs[0].map_len : 0);
 	return 0;
 }
 
-/*
- * Master-stop entry point.  Mask the sources, stop NAPI, stop both DMA
- * engines and wait for idle, then release every in-flight buffer.  This is
- * the upstream remove order (stop_napi -> tx_cleanup -> rx cleanup) adapted
- * to an ifdown/ifup cycle: descriptors and ring bases stay programmed, so
- * the next start only has to refill and re-enable.
- */
-void en7581_qdma_stop(struct en7581_fp *fp)
+int en7581_qdma_start(struct en7581_fp *fp)
+{
+	return en7581_qdma_start_one(fp, EN7581_QDMA0);
+}
+
+void en7581_qdma_stop_one(struct en7581_fp *fp, unsigned int id)
 {
 	struct en7581_qdma *q;
 	struct en7581_qdma_priv *priv;
@@ -741,10 +786,10 @@ void en7581_qdma_stop(struct en7581_fp *fp)
 	u32 status;
 	int ret;
 
-	if (!fp)
+	if (!fp || id >= EN7581_NUM_QDMA)
 		return;
 
-	q = &fp->qdma[EN7581_QDMA0];
+	q = &fp->qdma[id];
 	priv = en7581_qdma_priv(q);
 	if (!priv || !priv->started)
 		return;
@@ -775,13 +820,13 @@ void en7581_qdma_stop(struct en7581_fp *fp)
 				USEC_PER_MSEC, 50 * USEC_PER_MSEC, true, q,
 				REG_QDMA_GLOBAL_CFG);
 	if (ret)
-		dev_warn(fp->dev, "QDMA0 RX DMA busy timeout\n");
+		dev_warn(fp->dev, "QDMA%u RX DMA busy timeout\n", id);
 	ret = read_poll_timeout(en7581_qdma_rr, status,
 				!(status & GLOBAL_CFG_TX_DMA_BUSY_MASK),
 				USEC_PER_MSEC, 50 * USEC_PER_MSEC, true, q,
 				REG_QDMA_GLOBAL_CFG);
 	if (ret)
-		dev_warn(fp->dev, "QDMA0 TX DMA busy timeout\n");
+		dev_warn(fp->dev, "QDMA%u TX DMA busy timeout\n", id);
 
 	for (i = 0; i < EN7581_NUM_TX_IRQ; i++)
 		en7581_qdma_tx_irq_reset(q, i);
@@ -791,7 +836,12 @@ void en7581_qdma_stop(struct en7581_fp *fp)
 	for (i = 0; i < EN7581_ACTIVE_TX_RINGS; i++)
 		en7581_qdma_tx_drain(q, i);
 
-	dev_dbg(fp->dev, "QDMA0 stopped\n");
+	dev_dbg(fp->dev, "QDMA%u stopped\n", id);
+}
+
+void en7581_qdma_stop(struct en7581_fp *fp)
+{
+	en7581_qdma_stop_one(fp, EN7581_QDMA0);
 }
 
 /* ----------------------------------------------------------- WP3 movers */

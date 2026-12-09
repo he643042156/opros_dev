@@ -82,10 +82,19 @@ static inline unsigned int en7581_dp_tx_qid(void)
  */
 void en7581_dp_program_gdm(struct en7581_fp *fp, u32 gdm, u32 l2mtu)
 {
+	u32 pse_port;
+
 	if (!fp || gdm < EN7581_GDM1_IDX || gdm > EN7581_GDM4_IDX)
 		return;
 
-	en7581_gdm_set_fwd_cfg(fp, gdm, EN7581_PSE_PORT_CDM1);
+	/*
+	 * LAN GDMs forward to CDM1 (QDMA0).  GDM2 is the WAN/PON MAC and its
+	 * CPU queue is CDM2, the QDMA1 PSE port (airoha_ppe.c:99:
+	 * fe_cpu_port = qdma_id ? FE_PSE_PORT_CDM2 : FE_PSE_PORT_CDM1).
+	 */
+	pse_port = gdm == EN7581_GDM2_IDX ? EN7581_PSE_PORT_CDM2 :
+					   EN7581_PSE_PORT_CDM1;
+	en7581_gdm_set_fwd_cfg(fp, gdm, pse_port);
 	en7581_gdm_set_frame_size(fp, gdm, l2mtu + ETH_FCS_LEN);
 
 	if (gdm == EN7581_GDM4_IDX)
@@ -844,16 +853,16 @@ static int en7581_dp_create_gdm(struct en7581_fp *fp, u32 gdm_id,
 	return 0;
 }
 
-/* ------------------------------------------------- WP8-lite: eth5 (GDM2) */
+/* --------------------------------------------------- Phase B: eth5 (GDM2) */
 
 /*
- * MERGE_DESIGN section 3.3: the PON netdev exists only so the driver-agnostic
- * portinfo shim (a netdev literally named "eth5" with non-NULL ethtool_ops)
- * can make official RouterOS create PON@pon1.  There is no QDMA1 ownership,
- * no GDM2 MAC/forwarding programming and no PON PCS: the carrier is
- * permanently off and every transmitted frame is dropped, which is exactly
- * the honest "waiting-for-link-up" state of the reference board without
- * fibre (no fake state, R6).
+ * Phase B production state (design §3.1/§3.4): eth5 is a real PON netdev
+ * owned by en7581_fp.  QDMA1 provides the frame engine, GDM2 forwards to
+ * CDM2, and the protocol/control plane lives in airoha-xpon behind the
+ * en7581_pon_provider_ops contract.  The standard netdev/ethtool/DT
+ * ros-name="pon1" contract of the expansion-NIC pattern is unchanged from
+ * WP8-lite; only the data path behind ndo_start_xmit/ndo_fast_path_xmit is
+ * now real.
  *
  * The private struct is en7581_gdm_priv for uniformity; gdm_id is 2 and the
  * phylink/master_held/port_np fields stay zero, so none of the GDM1/GDM4
@@ -862,31 +871,29 @@ static int en7581_dp_create_gdm(struct en7581_fp *fp, u32 gdm_id,
 
 static int en7581_dp_pon_open(struct net_device *dev)
 {
-	/* No hardware to bring up and no link to poll. */
-	netif_carrier_off(dev);
-	netif_tx_start_all_queues(dev);
-	return 0;
+	struct en7581_gdm_priv *priv = netdev_priv(dev);
+
+	return en7581_pon_open(priv->fp);
 }
 
 static int en7581_dp_pon_stop(struct net_device *dev)
 {
-	netif_tx_stop_all_queues(dev);
-	netif_carrier_off(dev);
+	struct en7581_gdm_priv *priv = netdev_priv(dev);
+
+	en7581_pon_stop(priv->fp);
 	return 0;
 }
 
 /*
- * There is no PON data path yet: consume and account the frame as dropped.
- * Returning NETDEV_TX_OK matches the "no fake offload/state" rule; claiming a
- * transmit on a carrier-off port would make RouterOS statistics lie.
+ * en7581_pon_start_xmit() performs tag synthesis and QDMA1 enqueue.  It
+ * always consumes the skb and reports -ENOSPC on an internal drop, which
+ * ndo_start_xmit reports as a successful drop (no qdisc retry): this is
+ * the in-tree airoha_eth behaviour for PON frames as well.
  */
 static netdev_tx_t en7581_dp_pon_start_xmit(struct sk_buff *skb,
 					    struct net_device *dev)
 {
-	if (skb) {
-		dev->stats.tx_dropped++;
-		dev_kfree_skb_any(skb);
-	}
+	en7581_pon_start_xmit(dev, skb);
 	return NETDEV_TX_OK;
 }
 
@@ -899,11 +906,18 @@ static int en7581_dp_pon_change_mtu(struct net_device *dev, int new_mtu)
 	return 0;
 }
 
-/* Store-only l2mtu: unlike eth0/eth1, no GDM2 register is written. */
 static int en7581_dp_pon_change_l2mtu(struct net_device *dev, int new_l2mtu)
 {
+	struct en7581_gdm_priv *priv = netdev_priv(dev);
+
 	if (new_l2mtu < 68 || new_l2mtu > EN7581_L2MTU_MAX)
 		return -EINVAL;
+
+	if (priv->fp) {
+		en7581_dp_program_gdm(priv->fp, EN7581_GDM2_IDX,
+				      (u32)new_l2mtu);
+		skb_bin_request(dev->name, new_l2mtu + EN7581_SKB_BIN_HEADROOM);
+	}
 
 	WRITE_ONCE(dev->l2mtu, (unsigned int)new_l2mtu);
 	dev->max_mtu = (unsigned int)new_l2mtu;
@@ -912,7 +926,12 @@ static int en7581_dp_pon_change_l2mtu(struct net_device *dev, int new_l2mtu)
 	return 0;
 }
 
-/* No hardware address filter exists for GDM2 in WP8-lite. */
+/*
+ * GDM2 MAC follows the DT local-mac-address (02:dd:57:d4:b6:f7, RouterOS
+ * derives the PON serial from it).  A change is stored only: the shared FE
+ * LAN MAC registers are owned by the LAN range and rewriting them from the
+ * PON netdev would break FE forwarding for every other port.
+ */
 static int en7581_dp_pon_set_mac_address(struct net_device *dev, void *p)
 {
 	int err;
@@ -925,28 +944,25 @@ static int en7581_dp_pon_set_mac_address(struct net_device *dev, void *p)
 	return 0;
 }
 
-static void en7581_dp_pon_get_stats64(struct net_device *dev,
-				      struct rtnl_link_stats64 *stats)
-{
-	netdev_stats_to_stats64(stats, &dev->stats);
-}
-
 static const struct net_device_ops en7581_dp_pon_netdev_ops = {
 	.ndo_open		= en7581_dp_pon_open,
 	.ndo_stop		= en7581_dp_pon_stop,
 	.ndo_start_xmit		= en7581_dp_pon_start_xmit,
+	.ndo_fast_path_xmit	= en7581_pon_xmit_fast,
+	.ndo_xmit_commit	= en7581_tx_commit,
 	.ndo_change_mtu		= en7581_dp_pon_change_mtu,
 	.ndo_change_l2mtu	= en7581_dp_pon_change_l2mtu,
 	.ndo_set_mac_address	= en7581_dp_pon_set_mac_address,
 	.ndo_validate_addr	= eth_validate_addr,
-	.ndo_get_stats64	= en7581_dp_pon_get_stats64,
+	.ndo_get_stats64	= dev_get_tstats64,
 };
 
 /*
  * Dedicated const table: portinfo copies the whole ethtool_ops structure at
  * NETDEV_REGISTER and only replaces get_drvinfo, so it must be a real table
  * with a get_drvinfo slot.  bus_info reports "gdm2" through the shared
- * helper; get_link reads the permanently-off carrier.
+ * helper; get_link reads the carrier airoha-xpon publishes at O5/LLID
+ * readiness (honest off/los state without an OLT).
  */
 static const struct ethtool_ops en7581_dp_pon_ethtool_ops = {
 	.get_drvinfo		= en7581_dp_gdm_get_drvinfo,
@@ -955,7 +971,7 @@ static const struct ethtool_ops en7581_dp_pon_ethtool_ops = {
 };
 
 /*
- * en7581_dp_create_pon - register the WP8-lite GDM2 PON netdev.
+ * en7581_dp_create_pon - register the Phase B GDM2 PON netdev.
  *
  * Called from en7581_probe() while RTNL is held, after switch_init_of()
  * succeeded and after the per-port stats were allocated, i.e. when eth0,
@@ -965,7 +981,9 @@ static const struct ethtool_ops en7581_dp_pon_ethtool_ops = {
  *
  * The literal name "eth5" is never replaced by an eth%d fallback: portinfo
  * matches by name, so a collision is reported loudly instead (MERGE_DESIGN
- * risk R2).
+ * risk R2).  After registration the netdev is handed to packet_hook
+ * (fast_path_update_stats selects fast_path_tx_queue because
+ * ndo_fast_path_xmit exists) and the provider is published to airoha-xpon.
  */
 int en7581_dp_create_pon(struct en7581_fp *fp)
 {
@@ -973,6 +991,7 @@ int en7581_dp_create_pon(struct en7581_fp *fp)
 	struct en7581_gdm_priv *priv;
 	struct net_device *dev;
 	u8 addr[ETH_ALEN];
+	u32 l2mtu;
 	int ret;
 
 	if (!fp)
@@ -1008,10 +1027,8 @@ int en7581_dp_create_pon(struct en7581_fp *fp)
 	dev->l2mtu = fp->master && fp->master->l2mtu >= 68 ?
 		     fp->master->l2mtu : EN7581_DEFAULT_L2MTU;
 	dev->max_mtu = dev->l2mtu;
-	/* dev->stats + ndo_get_stats64, no pcpu tstats: nothing allocates or
-	 * frees them here and the drop counters stay trivially consistent.
-	 */
-	dev->pcpu_stat_type = NETDEV_PCPU_STAT_NONE;
+	/* RX/TX data accounting uses dev_sw_netstats_*(). */
+	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	dev->addr_len = ETH_ALEN;
 	dev->priv_flags |= IFF_NO_QUEUE;
 	dev->tx_queue_len = 0;
@@ -1046,9 +1063,22 @@ int en7581_dp_create_pon(struct en7581_fp *fp)
 	}
 
 	fp->pon_dev = dev;
+
+	/* GDM2 forwarding/frame limits toward CDM2 (QDMA1). */
+	l2mtu = dev->l2mtu;
+	en7581_dp_program_gdm(fp, EN7581_GDM2_IDX, l2mtu);
+
+	/* Select packet_hook's fast TX path for this netdev. */
+	fast_path_update_stats(dev);
+
+	/* Publish the provider only after the netdev is fully visible. */
+	smp_store_release(&fp->pon.ready, true);
+
 	dev_info(fp->dev,
-		 "%s ready: GDM2 PON netdev MAC %pM, carrier off, no QDMA1/data path\n",
-		 dev->name, dev->dev_addr);
+		 "%s ready: GDM2 PON netdev MAC %pM, QDMA1 provider %s\n",
+		 dev->name, dev->dev_addr,
+		 test_bit(EN7581_STATE_PON_QDMA, &fp->state) ?
+		 "ready" : "unavailable");
 	return 0;
 }
 
@@ -1212,6 +1242,8 @@ static void en7581_dp_cleanup_locked(struct en7581_fp *fp)
 	if (fp->pon_dev) {
 		struct net_device *pon = fp->pon_dev;
 
+		/* Withdraw the provider before the netdev disappears. */
+		smp_store_release(&fp->pon.ready, false);
 		fp->pon_dev = NULL;
 		if (netif_running(pon))
 			dev_close(pon);

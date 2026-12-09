@@ -27,6 +27,7 @@
 
 #include <linux/types.h>
 #include <linux/kernel.h>
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
@@ -40,6 +41,7 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/percpu.h>
+#include <linux/airoha-eth.h>
 
 #include "switch.h"
 #include "fwdfast.h"
@@ -94,6 +96,71 @@ enum en7581_fp_state {
 	EN7581_STATE_SWITCH_INIT,	/* switch_init_of() succeeded */
 	EN7581_STATE_SWITCH_STARTED,	/* switch_start() ran outside RTNL */
 	EN7581_STATE_OPEN,		/* switch0 ndo_open succeeded */
+	EN7581_STATE_PON_QDMA,		/* Phase B: QDMA1 initialised */
+};
+
+/* ------------------------------------------------------------- PON state */
+
+#define EN7581_PON_MAX_FLOWS	32
+
+/*
+ * One software flow-table entry.  tag is the airoha_qdma_tag word built at
+ * commit time: VALID|TCONT|GEM|PBIT (§3.2.2, airoha_eth.c:4255-4261).
+ */
+struct en7581_pon_flow_entry {
+	u16			vlan_id;
+	u8			pbit_mask;
+	u32			tag;
+};
+
+struct en7581_pon_flow_table {
+	unsigned int		count;
+	struct en7581_pon_flow_entry entries[];
+};
+
+/*
+ * Per-channel and aggregate PON data-path counters.  The layout mirrors
+ * struct airoha_pon_datapath_stats; atomic64 matches the in-tree driver's
+ * accounting (NAPI / xmit / debugfs readers are concurrent).
+ */
+struct en7581_pon_stats {
+	atomic64_t	tx_packets_submitted;
+	atomic64_t	tx_bytes_submitted;
+	atomic64_t	tx_packets_completed;
+	atomic64_t	tx_bytes_completed;
+	atomic64_t	tx_packets_hw_dropped;
+	atomic64_t	tx_busy;
+	atomic64_t	tx_dropped;
+	atomic64_t	tx_no_mapping;
+	atomic64_t	rx_data_packets;
+	atomic64_t	rx_control_packets;
+	atomic64_t	rx_control_fallback;
+	atomic64_t	rx_packets_delivered;
+	atomic64_t	rx_descriptors_dropped;
+	atomic64_t	rx_crc_errors;
+	atomic64_t	rx_runt_frames;
+	atomic64_t	rx_long_frames;
+	atomic64_t	tx_channel_packets[AIROHA_PON_MAX_QDMA_CHANNELS];
+	atomic64_t	rx_channel_packets[AIROHA_PON_MAX_QDMA_CHANNELS];
+	u32		last_tx_msg0;
+	u32		last_tx_msg1;
+	u32		last_rx_msg0;
+	u32		last_rx_msg1;
+};
+
+/*
+ * Phase B PON provider state embedded in the singleton en7581_fp object.
+ * flow_lock serialises flow-table commits (mutex, process context only);
+ * TX/RX readers take the table under RCU exactly like airoha_eth.
+ */
+struct en7581_pon {
+	struct en7581_pon_flow_table __rcu *flow_table;
+	struct mutex	flow_lock;
+	u32		qdma_tag;	/* VALID|EPON|TCONT for EPON mode */
+	const struct airoha_pon_link_ops *link_ops;
+	void		*link_priv;
+	struct en7581_pon_stats stats;
+	bool		ready;		/* published with smp_store_release */
 };
 
 /* --------------------------------------------------------------- DT/CPU */
@@ -175,6 +242,7 @@ struct en7581_tx_buf {
 	u16			len;		/* mapped length */
 	u8			port;		/* GSW source/egress port */
 	u8			tpid;		/* 0/1/2 */
+	bool			pon;		/* Phase B: QDMA1/PON frame */
 };
 
 /*
@@ -290,6 +358,7 @@ struct en7581_fp {
 	 * (MERGE_DESIGN 3.3 item 1).
 	 */
 	struct net_device	*pon_dev;
+	struct en7581_pon	pon;		/* Phase B provider state */
 
 	struct en7581_qdma	qdma[EN7581_NUM_QDMA];	/* [2] */
 
@@ -416,6 +485,12 @@ void en7581_qdma_cleanup(struct en7581_fp *fp);
 int en7581_qdma_start(struct en7581_fp *fp);
 void en7581_qdma_stop(struct en7581_fp *fp);
 
+/* Phase B: per-engine entry points for the QDMA1/PON instance. */
+int en7581_qdma_init_one(struct en7581_fp *fp, unsigned int id);
+void en7581_qdma_cleanup_one(struct en7581_fp *fp, unsigned int id);
+int en7581_qdma_start_one(struct en7581_fp *fp, unsigned int id);
+void en7581_qdma_stop_one(struct en7581_fp *fp, unsigned int id);
+
 /* WP3 (movers/stats) */
 int en7581_tx_skb(struct net_device *dev, struct sk_buff *skb);
 int en7581_tx_fast(struct net_device *dev, struct fp_buf *fpb);
@@ -452,6 +527,22 @@ void en7581_phy_cleanup(struct en7581_fp *fp);
  * failure (name collision, allocation/registration).
  */
 int en7581_dp_create_pon(struct en7581_fp *fp);
+
+/*
+ * Phase B PON provider and QDMA1/GDM2 data path (design section 3.2-3.4).
+ * en7581_pon_* is a new translation unit; it owns the provider contract
+ * shared with airoha-xpon and the PON TX/RX movers.
+ */
+int en7581_pon_init(struct en7581_fp *fp);
+void en7581_pon_cleanup(struct en7581_fp *fp);
+int en7581_pon_open(struct en7581_fp *fp);
+void en7581_pon_stop(struct en7581_fp *fp);
+bool en7581_pon_owns_netdev(const struct net_device *ndev);
+int en7581_pon_start_xmit(struct net_device *dev, struct sk_buff *skb);
+int en7581_pon_xmit_fast(struct net_device *dev, struct fp_buf *fpb);
+void en7581_pon_rx_desc(struct en7581_fp *fp, struct en7581_qdma *q,
+			unsigned int qid, void *base, unsigned int len,
+			u32 ctrl, u32 msg0, u32 msg1);
 
 /* ------------------------------------------------------------- WP4 ABI */
 
