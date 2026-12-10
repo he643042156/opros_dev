@@ -1,0 +1,16 @@
+--- a/net/netfilter/nf_conntrack_acct.c
++++ b/net/netfilter/nf_conntrack_acct.c
+@@ -17,7 +17,12 @@
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
+ 
+-static bool nf_ct_acct __read_mostly;
++/* RouterOS 7.26beta7 official binary default is true: the pernet init at
++ * 0x66dec0 loads the byte at 0xa0ec14 (= 0x01) and stores it into
++ * net->ct.sysctl_acct (net+0xcc8).  Mirror the official default (R-01);
++ * upstream 5.6.3 GPL source has false, the shipped binary differs.
++ */
++static bool nf_ct_acct __read_mostly = true;
+ 
+ module_param_named(acct, nf_ct_acct, bool, 0644);
+ MODULE_PARM_DESC(acct, "Enable connection tracking flow accounting.");

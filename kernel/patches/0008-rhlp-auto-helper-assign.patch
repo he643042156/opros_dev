@@ -1,0 +1,291 @@
+diff --git a/include/net/netfilter/nf_conntrack.h b/include/net/netfilter/nf_conntrack.h
+index 7e26611..856ec55 100644
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -62,6 +62,13 @@ struct nf_conntrack_net {
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	struct nf_conntrack_net_ecache ecache;
+ #endif
++	/* RHLP: per-tuple automatic helper assignment (official RouterOS
++	 * 5.6.3 parity).  Kept in the conntrack per-net data instead of
++	 * struct netns_ct so that struct net layout and out-of-tree module
++	 * offsets built against build149 stay unchanged.
++	 */
++	bool			auto_assign_helper_warned;
++	int			sysctl_auto_assign_helper;
+ };
+ 
+ #include <linux/types.h>
+@@ -281,15 +288,12 @@ static inline bool nf_is_loopback_packet(const struct sk_buff *skb)
+ 	return skb->dev && skb->skb_iif && skb->dev->flags & IFF_LOOPBACK;
+ }
+ 
+-static inline void nf_conntrack_alter_reply(struct nf_conn *ct,
+-					    const struct nf_conntrack_tuple *newreply)
+-{
+-	/* Must be unconfirmed, so not in hash table yet */
+-	if (WARN_ON(nf_ct_is_confirmed(ct)))
+-		return;
+-
+-	ct->tuplehash[IP_CT_DIR_REPLY].tuple = *newreply;
+-}
++/* Implemented in nf_conntrack_core.c (RHLP: out-of-line again, because
++ * it may re-run the automatic helper lookup after NAT, official 5.6.3
++ * semantics).  Must be unconfirmed, so not in hash table yet.
++ */
++void nf_conntrack_alter_reply(struct nf_conn *ct,
++			      const struct nf_conntrack_tuple *newreply);
+ 
+ #define nfct_time_stamp ((u32)(jiffies))
+ 
+diff --git a/include/net/netfilter/nf_conntrack_helper.h b/include/net/netfilter/nf_conntrack_helper.h
+index 24cf3d2..defdfb2 100644
+--- a/include/net/netfilter/nf_conntrack_helper.h
++++ b/include/net/netfilter/nf_conntrack_helper.h
+@@ -115,6 +115,8 @@ struct nf_conn_help *nf_ct_helper_ext_add(struct nf_conn *ct, gfp_t gfp);
+ int __nf_ct_try_assign_helper(struct nf_conn *ct, struct nf_conn *tmpl,
+ 			      gfp_t flags);
+ 
++void nf_conntrack_helper_pernet_init(struct net *net);
++
+ int nf_ct_helper(struct sk_buff *skb, struct nf_conn *ct,
+ 		 enum ip_conntrack_info ctinfo, u16 proto);
+ int nf_ct_add_helper(struct nf_conn *ct, const char *name, u8 family,
+diff --git a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
+index db1b738..cc87eb7 100644
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -1811,7 +1811,7 @@ init_conntrack(struct net *net, struct nf_conn *tmpl,
+ 		}
+ 		spin_unlock_bh(&nf_conntrack_expect_lock);
+ 	}
+-	if (!exp && tmpl)
++	if (!exp)
+ 		__nf_ct_try_assign_helper(ct, tmpl, GFP_ATOMIC);
+ 
+ 	/* Other CPU might have obtained a pointer to this object before it was
+@@ -2070,6 +2070,33 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(nf_conntrack_in);
+ 
++/* RHLP: restored as an out-of-line function (6.18 had reduced this to a
++ * tuple assignment inline in nf_conntrack.h).  Official binary
++ * nf_conntrack_alter_reply (REA decompile 0x662264) assigns the new reply
++ * tuple, then, unless ct->master is set or expectations exist, calls
++ * __nf_ct_try_assign_helper(ct, NULL, GFP_ATOMIC).  This re-runs the
++ * automatic helper lookup after NAT rewrote the reply tuple.
++ */
++void nf_conntrack_alter_reply(struct nf_conn *ct,
++			      const struct nf_conntrack_tuple *newreply)
++{
++	struct nf_conn_help *help = nfct_help(ct);
++
++	/* Should be unconfirmed, so not in hash table yet */
++	if (WARN_ON(nf_ct_is_confirmed(ct)))
++		return;
++
++	ct->tuplehash[IP_CT_DIR_REPLY].tuple = *newreply;
++
++	if (ct->master || (help && !hlist_empty(&help->expectations)))
++		return;
++
++	rcu_read_lock();
++	__nf_ct_try_assign_helper(ct, NULL, GFP_ATOMIC);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(nf_conntrack_alter_reply);
++
+ /* Refresh conntrack for this many jiffies and do accounting if do_acct is 1 */
+ void __nf_ct_refresh_acct(struct nf_conn *ct,
+ 			  enum ip_conntrack_info ctinfo,
+diff --git a/net/netfilter/nf_conntrack_helper.c b/net/netfilter/nf_conntrack_helper.c
+index ea0cdb7..2c8d65b 100644
+--- a/net/netfilter/nf_conntrack_helper.c
++++ b/net/netfilter/nf_conntrack_helper.c
+@@ -37,6 +37,24 @@ unsigned int nf_ct_helper_hsize __read_mostly;
+ EXPORT_SYMBOL_GPL(nf_ct_helper_hsize);
+ static unsigned int nf_ct_helper_count __read_mostly;
+ 
++/* RHLP: restore automatic per-tuple helper assignment (5.6.3 parity).
++ *
++ * Official RouterOS 7.26beta7 kernel (recovered vmlinux Image726.elf,
++ * sha256 2c79f464b5857123443de79d5f8914e713441ae3d14deb6a0ffef4dc978baa86):
++ * nf_conntrack_helper_pernet_init (REA decompile 0x669e64) loads the
++ * 1-byte data item at 0xa0ebfc and stores it into
++ * net->ct.sysctl_auto_assign_helper; REA read-bytes 0xa0ebfc = 0x01.
++ * The vendor build therefore ships nf_ct_auto_assign_helper = true,
++ * while keeping the stock parameter description below verbatim
++ * (string "Enable automatic conntrack helper assignment (default 0)"
++ * present in the vendor image).  Upstream 5.6.3 source ships false;
++ * per R-01 the official binary is authoritative.
++ */
++static bool nf_ct_auto_assign_helper __read_mostly = true;
++module_param_named(nf_conntrack_helper, nf_ct_auto_assign_helper, bool, 0644);
++MODULE_PARM_DESC(nf_conntrack_helper,
++		 "Enable automatic conntrack helper assignment (default 0)");
++
+ static DEFINE_MUTEX(nf_ct_nat_helpers_mutex);
+ static struct list_head nf_ct_nat_helpers __read_mostly;
+ 
+@@ -188,31 +206,87 @@ nf_ct_helper_ext_add(struct nf_conn *ct, gfp_t gfp)
+ }
+ EXPORT_SYMBOL_GPL(nf_ct_helper_ext_add);
+ 
++/* RHLP: tuple-keyed helper lookup, restored from the official 5.6.3
++ * kernel.  The lookup key is the reply tuple; the helper's
++ * tuple.src.u.all holds the watched server port and the mask keeps only
++ * src.u.all (0xFFFF), so matching is on {l3num, protonum, reply src
++ * port}.  Official binary evidence: helper find FUN_00669664
++ * (REA decompile corpus kernel726/pseudo_core/functions/0x669664.c)
++ * compares helper->tuple u.all/l3num/protonum against the reply tuple
++ * passed as ct+0x58; lookup is reached from __nf_ct_try_assign_helper
++ * (0x669780) and nf_conntrack_alter_reply (0x662264).
++ */
++static struct nf_conntrack_helper *
++__nf_ct_helper_find(const struct nf_conntrack_tuple *tuple)
++{
++	struct nf_conntrack_helper *helper;
++	struct nf_conntrack_tuple_mask mask = { .src.u.all = htons(0xFFFF) };
++	unsigned int h;
++
++	if (!nf_ct_helper_count)
++		return NULL;
++
++	h = helper_hash(tuple);
++	hlist_for_each_entry_rcu(helper, &nf_ct_helper_hash[h], hnode) {
++		if (nf_ct_tuple_src_mask_cmp(tuple, &helper->tuple, &mask))
++			return helper;
++	}
++	return NULL;
++}
++
++static struct nf_conntrack_helper *
++nf_ct_lookup_helper(struct nf_conn *ct, struct net *net)
++{
++	struct nf_conntrack_net *cnet = nf_ct_pernet(net);
++
++	if (!cnet->sysctl_auto_assign_helper) {
++		if (cnet->auto_assign_helper_warned)
++			return NULL;
++		if (!__nf_ct_helper_find(&ct->tuplehash[IP_CT_DIR_REPLY].tuple))
++			return NULL;
++		pr_info("nf_conntrack: default automatic helper assignment "
++			"has been turned off for security reasons and CT-based "
++			" firewall rule not found. Use the iptables CT target "
++			"to attach helpers instead.\n");
++		cnet->auto_assign_helper_warned = 1;
++		return NULL;
++	}
++
++	return __nf_ct_helper_find(&ct->tuplehash[IP_CT_DIR_REPLY].tuple);
++}
++
+ int __nf_ct_try_assign_helper(struct nf_conn *ct, struct nf_conn *tmpl,
+ 			      gfp_t flags)
+ {
+ 	struct nf_conntrack_helper *helper = NULL;
+ 	struct nf_conn_help *help;
++	struct net *net = nf_ct_net(ct);
+ 
+-	/* We already got a helper explicitly attached (e.g. nft_ct) */
++	/* We already got a helper explicitly attached. The function
++	 * nf_conntrack_alter_reply - in case NAT is in use - asks for looking
++	 * the helper up again.  Skip this automatic re-lookup, otherwise
++	 * we'll lose the helper.
++	 */
+ 	if (test_bit(IPS_HELPER_BIT, &ct->status))
+ 		return 0;
+ 
+-	if (WARN_ON_ONCE(!tmpl))
+-		return 0;
+-
+-	help = nfct_help(tmpl);
+-	if (help != NULL) {
+-		helper = rcu_dereference(help->helper);
+-		set_bit(IPS_HELPER_BIT, &ct->status);
++	if (tmpl != NULL) {
++		help = nfct_help(tmpl);
++		if (help != NULL) {
++			helper = rcu_dereference(help->helper);
++			set_bit(IPS_HELPER_BIT, &ct->status);
++		}
+ 	}
+ 
+ 	help = nfct_help(ct);
+ 
+ 	if (helper == NULL) {
+-		if (help)
+-			RCU_INIT_POINTER(help->helper, NULL);
+-		return 0;
++		helper = nf_ct_lookup_helper(ct, net);
++		if (helper == NULL) {
++			if (help)
++				RCU_INIT_POINTER(help->helper, NULL);
++			return 0;
++		}
+ 	}
+ 
+ 	if (help == NULL) {
+@@ -535,6 +609,14 @@ int nf_conntrack_helper_init(void)
+ 	return 0;
+ }
+ 
++void nf_conntrack_helper_pernet_init(struct net *net)
++{
++	struct nf_conntrack_net *cnet = nf_ct_pernet(net);
++
++	cnet->auto_assign_helper_warned = false;
++	cnet->sysctl_auto_assign_helper = nf_ct_auto_assign_helper;
++}
++
+ void nf_conntrack_helper_fini(void)
+ {
+ 	kvfree(nf_ct_helper_hash);
+diff --git a/net/netfilter/nf_conntrack_standalone.c b/net/netfilter/nf_conntrack_standalone.c
+index 79b5cc3..74c7f9c 100644
+--- a/net/netfilter/nf_conntrack_standalone.c
++++ b/net/netfilter/nf_conntrack_standalone.c
+@@ -646,6 +646,7 @@ enum nf_ct_sysctl_index {
+ 	NF_SYSCTL_CT_LOG_INVALID,
+ 	NF_SYSCTL_CT_EXPECT_MAX,
+ 	NF_SYSCTL_CT_ACCT,
++	NF_SYSCTL_CT_HELPER,
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	NF_SYSCTL_CT_EVENTS,
+ #endif
+@@ -752,6 +753,19 @@ static struct ctl_table nf_ct_sysctl_table[] = {
+ 		.extra1 	= SYSCTL_ZERO,
+ 		.extra2 	= SYSCTL_ONE,
+ 	},
++	/* RHLP: official 5.6.3 sysctl gate for automatic helper assignment;
++	 * default comes from the nf_conntrack_helper module parameter
++	 * (official vendor binary initialises it to 1).  .data is filled in
++	 * nf_conntrack_standalone_init_sysctl() from the per-net data.
++	 */
++	[NF_SYSCTL_CT_HELPER] = {
++		.procname	= "nf_conntrack_helper",
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1 	= SYSCTL_ZERO,
++		.extra2 	= SYSCTL_ONE,
++	},
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	[NF_SYSCTL_CT_EVENTS] = {
+ 		.procname	= "nf_conntrack_events",
+@@ -1073,6 +1087,7 @@ static int nf_conntrack_standalone_init_sysctl(struct net *net)
+ 	table[NF_SYSCTL_CT_CHECKSUM].data = &net->ct.sysctl_checksum;
+ 	table[NF_SYSCTL_CT_LOG_INVALID].data = &net->ct.sysctl_log_invalid;
+ 	table[NF_SYSCTL_CT_ACCT].data = &net->ct.sysctl_acct;
++	table[NF_SYSCTL_CT_HELPER].data = &cnet->sysctl_auto_assign_helper;
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	table[NF_SYSCTL_CT_EVENTS].data = &net->ct.sysctl_events;
+ #endif
+@@ -1146,6 +1161,7 @@ static int nf_conntrack_pernet_init(struct net *net)
+ 	int ret;
+ 
+ 	net->ct.sysctl_checksum = 1;
++	nf_conntrack_helper_pernet_init(net);
+ 
+ 	ret = nf_conntrack_standalone_init_sysctl(net);
+ 	if (ret < 0)

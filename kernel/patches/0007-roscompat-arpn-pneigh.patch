@@ -1,0 +1,39 @@
+--- roscompat_fastpath.c.orig	2026-11-28 22:32:04.214471308 +0800
++++ /home/free/xg-040g-md/fwdfast_rea/work/kernel149/linux-6.18.60-149-src/drivers/misc/roscompat/roscompat_fastpath.c	2026-12-10 14:35:37.845695966 +0800
+@@ -295,10 +295,35 @@
+ 	read_unlock(&n->lock);
+ }
+ 
++static void rs_arpn_format_pneigh(struct seq_file *seq,
++				  struct pneigh_entry *n)
++{
++	struct net_device *dev = n->dev;
++	int hatype = dev ? dev->type : 0;
++	char tbuf[16];
++
++	sprintf(tbuf, "%pI4", n->key);
++	/* Vendor 7.26 arp.c 0x6ab9c0: arpn proxy rows show NUD_PERMANENT
++	 * as the state column with the fixed all-zero MAC. */
++	seq_printf(seq, "%-16s 0x%-10x0x%-10x%s     *        %s\n",
++		   tbuf, hatype, NUD_PERMANENT, "00:00:00:00:00:00",
++		   dev ? dev->name : "*");
++}
++
+ static int rs_arpn_show(struct seq_file *seq, void *v)
+ {
+-	if (v == SEQ_START_TOKEN)
++	struct neigh_seq_state *state = seq->private;
++
++	if (v == SEQ_START_TOKEN) {
+ 		seq_puts(seq, RS_ARPN_HEADER);
++		return 0;
++	}
++	/* neigh_seq_start(SKIP_NOARP) iterates proxy entries too; the vendor
++	 * show function branches on NEIGH_SEQ_IS_PNEIGH exactly like Linux'
++	 * arp_seq_show.  Without this, a proxy ARP entry would be cast to
++	 * struct neighbour and formatted from garbage fields. */
++	if (state->flags & NEIGH_SEQ_IS_PNEIGH)
++		rs_arpn_format_pneigh(seq, v);
+ 	else
+ 		rs_arpn_format(seq, v);
+ 	return 0;

@@ -281,3 +281,31 @@ cp <repo>/kernel/config/xg-040g-md-realdev-k149.config .config   # #149 晋级�
    证据见 `opros_build/docs/board/reports/board36_wp12s11r14_wave5b/`。
 5. `#147` 的 3 条 macsec 新导出（`macsec_get_real_dev` 等）已登记在 symvers 基线，
    不影响既有模块 CRC。
+
+## 6. 内核 #150（2026-12-10 W-INTEG GAP-FIX 集成）
+
+- 口径：**#150 = #149 源码 + 补丁 0007–0010 + `config/xg-040g-md-realdev-k150.config`**；
+  工具链 `toolchain-15f71509c9`（与 #149 现行 `.config` 的 `CONFIG_CC_VERSION_TEXT` 一致）。
+- 补丁：
+  - `0007-roscompat-arpn-pneigh.patch`：G17 `/proc/net/arpn` pneigh（0x80）行修复（roscompat 源树，S-1 程序）。
+  - `0008-rhlp-auto-helper-assign.patch`：按 tuple 自动 conntrack helper 分配（官方 7.26beta7 默认 1）。
+  - `0009-appmark-destroy-conntrack-hook.patch`：appmark conntrack 销毁钩子（connlimit → appmark → trafflow 次序）。
+  - `0010-acct-default-official-parity.patch`：`nf_ct_acct` 默认 true。依据：官方 vmlinux `Image726.elf`
+    （sha256 `2c79f464…`）REA 反编译 `nf_conntrack_init_net` 调用链（入口 `0x666b28`，evidence
+    `ev_5b926e72…`）定位 `nf_conntrack_acct_pernet_init` `0x66dec0`：`ldrb w1,[x1,#3092]`
+    （VA `0xa0ec14` = **0x01**）、`str w1,[x0,#3272]`（`net->ct.sysctl_acct`，net+0xcc8）。
+    上游 5.6.3 GPL 源为 false、官方二进制为 true，按 R-01 取二进制。
+- 身份（ax3lab，同工具链/配置/路径复现）：
+  - `Image.gz` sha256 `d1c0de6a76169e263e39bed5274f6f51be3a19871992af4b5c14b2c79d61e8cf` / 17,088,567 B
+  - `Image` sha256 `eee8c020a5d9aa096f816a8cc9304d413c59ec7082d2a34f62c3c5c90d9301e8`
+  - `vmlinux` sha256 `45e452510eb390582361a34f8532122ea3b7745e07273ffca06c7e540fe45c32`
+  - `System.map` sha256 `da7f6ac4b791efc4d8339ca5ee625094ad7eaf5bd70e4c672a3f4f3d0eca2fd8`
+  - `Module.symvers` sha256 `d2af9a22e33ced2d2ba1e5b3e7fd20851feff35819e6df5268ed16b4cd196530`（#150 全量构建后与 acct 重链均未变）
+  - `.config` sha256 `ebc22197ec9d3fd758ae716f1cdf6891e3db7d5b366e6c28d8d7af78daaacd66`；相对 #149 仅 R-02 必要并集（14 直写 + 9 隐含）。
+  - banner `#150 SMP Thu Dec 10 18:27:02 CST 2026`（构建时 `KBUILD_BUILD_VERSION=150`）。
+- **ABI 重要事实**：`CONFIG_NF_CONNTRACK_PPTP=m` select `CONFIG_NF_CT_PROTO_GRE=y`，后者在
+  `struct nf_ip_net`（`struct netns_ct` 内）新增 `struct nf_gre_net gre`，使 `sizeof(struct netns_ct)`
+  128→152 B、`offsetof(struct net, gen)` 3032→3056（`net_generic` 受影响）。因此 **#149 时代构建的
+  所有 OOT 模块必须按 #150 重建**（W-INTEG 已全量重建 34 个 OOT + 17 ebtables + 4 PON）。
+  RHLP 报告“struct net 布局不变”的结论仅对 RHLP 补丁本身成立；W-NF 配置并集引入了该 24 B 偏移，
+  已由 DWARF（build149/build150 vmlinux `struct net` 成员偏移）与 QEMU 早期崩溃（旧 ebtables）双向证实。
