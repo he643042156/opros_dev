@@ -309,3 +309,33 @@ cp <repo>/kernel/config/xg-040g-md-realdev-k149.config .config   # #149 晋级�
   所有 OOT 模块必须按 #150 重建**（W-INTEG 已全量重建 34 个 OOT + 17 ebtables + 4 PON）。
   RHLP 报告“struct net 布局不变”的结论仅对 RHLP 补丁本身成立；W-NF 配置并集引入了该 24 B 偏移，
   已由 DWARF（build149/build150 vmlinux `struct net` 成员偏移）与 QEMU 早期崩溃（旧 ebtables）双向证实。
+
+## 7. 内核 #151（2026-12-10 IFACE-STATUS-FIX：ethtool 5.6.3 方言兼容）
+
+- 口径：**#151 = #150 源码 + 补丁 `0011-ethtool-56-link-ksettings-compat.patch`**；配置与 #150
+  逐字节相同（`ebc22197…`，无 config delta）；工具链 `toolchain-15f71509c9`。
+- 背景（R-01/REA）：官方 RouterOS 7.26beta7 `net` 按 Linux v5.6.3 方言单次调用
+  `ETHTOOL_GLINKSETTINGS`，`link_mode_masks_nwords` 硬编码 **3**（REA net `FUN_00041dd0@0x41dd0`
+  L425-427、`FUN_00043d08@0x43d08` L129-135；解析 `FUN_0003fe14@0x3fe14` L39/49/55-62/132/134，
+  supported=+0x30、advertising=+0x3c、lp_advertising=+0x48）。v5.6.3 `__ETHTOOL_LINK_MODE_MASK_NBITS=74`
+  → NU32=3，应答 = 0x30 基座 + 3×3 字掩码 = **0x54 B**（`/home/free/ros-work/linux-5.6.3` 源码核对）。
+  6.18 NBITS=121 → NU32=4，在调用驱动前拒绝，回 `nwords=-4` + 清零基座，net 读 speed=0 后丢弃
+  Rate/Full Duplex（6 口全部受影响）。
+- 补丁行为：仅 `nwords==3` 时进入 5.6.3 兼容分支——调用驱动、回 0x30 基座 + 三组 3 字掩码，
+  第三字按 v5.6.3 位宽 74 清尾（bit 74..95 置零）；`nwords==4` 现代路径零改动，其他 nwords 仍走
+  现代负值握手。`compiletime_assert(sizeof(ethtool_link_usettings_56)==0x54)` 固化布局。
+  独立 patch sha256 `44cb636145dc7ee152ec03498664ef5db10c1d45282e130fda22d5ecc7433613`，
+  正/反 `patch -p1` 均逐字节还原（可回退）。
+- 身份（ax3lab，同工具链/配置/路径复现）：
+  - `Image.gz` sha256 `f2bfb3954bd9143f6417cc95068a4f6119e0d91b3dbaa6fb2a98cd2fd41c3063` / 17,089,046 B
+  - `Image` sha256 `66794e7d8dac657978dc341e3b3ce5be374e295803ef1b783315502d9a3b29ed`
+  - `vmlinux` sha256 `db1e498fe70364ad4745dfaf440bfa32a56e0902553a3c12dee83e85d87a1bba`
+  - `System.map` sha256 `2d360e848a0cb8c982adaba0c722fb23e260b02429cbd935271ca9093355d87a`
+  - `Module.symvers` sha256 `d2af9a22e33ced2d2ba1e5b3e7fd20851feff35819e6df5268ed16b4cd196530`
+    （与 #150 逐字节相同；F1 不改变任何导出符号）
+  - `.config` sha256 `ebc22197ec9d3fd758ae716f1cdf6891e3db7d5b366e6c28d8d7af78daaacd66`（= #150）
+  - banner `#151 SMP Thu Dec 10 23:32:22 CST 2026`（`build151/.version` 由 #150 的 150 自增）。
+- 验证：QEMU（S-5）正/负对照通过（#151：nwords=3→3/speed=10000/duplex=1/bit74 清零/0x54 哨兵干净，
+  nwords=0→-4，nwords=4→4；#150：nwords=3→-4/零基座/掩码区未触碰）；Boot #82 官方 CLI 显示
+  ether2 10Gbps/full、ether3/lan2/lan3/lan4 1Gbps/full。详见
+  `opros_build/docs/campaign/iface_status_fix_20261210/`。

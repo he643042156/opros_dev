@@ -499,9 +499,31 @@ en7581_dp_gdm_set_link_ksettings(struct net_device *dev,
 	return phylink_ethtool_ksettings_set(priv->phylink, cmd);
 }
 
+/*
+ * GDM1 (eth0) is the internal 10G switch conduit.  It has no phylink
+ * instance (en7581_dp_gdm_open() keeps its carrier on while the netdev is
+ * administratively up), so the shared phylink helper cannot answer; report
+ * the fixed internal link mode directly.  RouterOS net derives Rate from
+ * ethtool_link_settings.speed and Full Duplex from .duplex, so without this
+ * callback eth0 stays at -EOPNOTSUPP and both fields disappear from
+ * /interface ethernet monitor (iface_status_diagnosis_20261210.md F2).
+ */
+static int en7581_dp_gdm1_get_link_ksettings(struct net_device *dev,
+					     struct ethtool_link_ksettings *cmd)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->base.speed = SPEED_10000;
+	cmd->base.duplex = DUPLEX_FULL;
+	cmd->base.autoneg = AUTONEG_DISABLE;
+	cmd->base.port = PORT_MII;
+	cmd->base.transceiver = XCVR_INTERNAL;
+	return 0;
+}
+
 static const struct ethtool_ops en7581_dp_eth0_ethtool_ops = {
 	.get_drvinfo		= en7581_dp_gdm_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
+	.get_link_ksettings	= en7581_dp_gdm1_get_link_ksettings,
 };
 
 static const struct ethtool_ops en7581_dp_eth1_ethtool_ops = {

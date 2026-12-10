@@ -1,0 +1,118 @@
+--- a/net/ethtool/ioctl.c
++++ b/net/ethtool/ioctl.c
+@@ -434,6 +434,38 @@
+ 	} link_modes;
+ };
+ 
++/*
++ * RouterOS 7.26beta7 / Linux v5.6.3 ETHTOOL_GLINKSETTINGS dialect
++ * -----------------------------------------------------------------
++ * The official net binary is built against the v5.6.3 UAPI and asks for link
++ * settings with a single, non-handshaking call whose link_mode_masks_nwords
++ * is hardcoded to 3 (REA: net FUN_00041dd0@0x41dd0 L425-427 and
++ * FUN_00043d08@0x43d08 L129-135; the reply is parsed by FUN_0003fe14@0x3fe14,
++ * supported at +0x30, advertising at +0x3c, lp_advertising at +0x48).
++ *
++ * v5.6.3 had __ETHTOOL_LINK_MODE_MASK_NBITS = 74, i.e. NU32 = 3, and its
++ * reply was sizeof(struct ethtool_link_usettings) = 0x30 (base) + 3 * 3 * 4
++ * (masks) = 0x54 bytes.  v6.18 has NBITS = 121, i.e. NU32 = 4, and rejects
++ * any other word count before the driver is called, so the same request is
++ * answered with a zeroed base and link_mode_masks_nwords = -4; net then reads
++ * speed = 0 and drops both Rate and Full Duplex for every port.
++ *
++ * Keep the modern 4-word dialect untouched and answer the exact v5.6.3 word
++ * count with the v5.6.3 reply layout instead.
++ */
++#define ETHTOOL_LINK_MODE_MASK_NU32_56		3
++#define ETHTOOL_LINK_MODE_MASK_NBITS_56		96
++#define ETHTOOL_LINK_MODE_MASK_VALID_56		74
++
++struct ethtool_link_usettings_56 {
++	struct ethtool_link_settings base;
++	struct {
++		__u32 supported[ETHTOOL_LINK_MODE_MASK_NU32_56];
++		__u32 advertising[ETHTOOL_LINK_MODE_MASK_NU32_56];
++		__u32 lp_advertising[ETHTOOL_LINK_MODE_MASK_NU32_56];
++	} link_modes;
++};
++
+ /* Internal kernel helper to query a device ethtool_link_settings. */
+ int __ethtool_get_link_ksettings(struct net_device *dev,
+ 				 struct ethtool_link_ksettings *link_ksettings)
+@@ -521,6 +553,43 @@
+ 	return 0;
+ }
+ 
++/*
++ * v5.6.3 reply layout: 0x30-byte base + three 3-word masks = 0x54 bytes.
++ * The tail of the third word is masked to the v5.6.3 bitmap width (74 bits)
++ * so a 5.6-dialect userspace sees exactly what a 5.6.3 kernel could produce;
++ * bits 74..95 did not exist in that UAPI.
++ */
++static int
++store_link_ksettings_for_user_56(void __user *to,
++				 const struct ethtool_link_ksettings *from)
++{
++	struct ethtool_link_usettings_56 link_usettings;
++	const __u32 tail = (1U << (ETHTOOL_LINK_MODE_MASK_VALID_56 - 64)) - 1;
++
++	compiletime_assert(sizeof(link_usettings) == 0x54,
++			   "v5.6.3 ethtool_link_usettings size changed");
++
++	memset(&link_usettings, 0, sizeof(link_usettings));
++	memcpy(&link_usettings.base, &from->base, sizeof(link_usettings.base));
++	bitmap_to_arr32(link_usettings.link_modes.supported,
++			from->link_modes.supported,
++			ETHTOOL_LINK_MODE_MASK_NBITS_56);
++	bitmap_to_arr32(link_usettings.link_modes.advertising,
++			from->link_modes.advertising,
++			ETHTOOL_LINK_MODE_MASK_NBITS_56);
++	bitmap_to_arr32(link_usettings.link_modes.lp_advertising,
++			from->link_modes.lp_advertising,
++			ETHTOOL_LINK_MODE_MASK_NBITS_56);
++	link_usettings.link_modes.supported[2] &= tail;
++	link_usettings.link_modes.advertising[2] &= tail;
++	link_usettings.link_modes.lp_advertising[2] &= tail;
++
++	if (copy_to_user(to, &link_usettings, sizeof(link_usettings)))
++		return -EFAULT;
++
++	return 0;
++}
++
+ /* Query device for its ethtool_link_settings. */
+ static int ethtool_get_link_ksettings(struct net_device *dev,
+ 				      void __user *useraddr)
+@@ -537,6 +606,32 @@
+ 			   sizeof(link_ksettings.base)))
+ 		return -EFAULT;
+ 
++	/*
++	 * RouterOS 7.26beta7 net speaks the v5.6.3 dialect: it requests three
++	 * mask words once and expects the 0x54-byte v5.6.3 reply.  Answer it
++	 * with the driver's current settings; the modern 4-word path below is
++	 * unchanged.
++	 */
++	if (link_ksettings.base.link_mode_masks_nwords ==
++	    ETHTOOL_LINK_MODE_MASK_NU32_56) {
++		memset(&link_ksettings, 0, sizeof(link_ksettings));
++		err = dev->ethtool_ops->get_link_ksettings(dev, &link_ksettings);
++		if (err < 0)
++			return err;
++
++		link_ksettings.base.cmd = ETHTOOL_GLINKSETTINGS;
++		link_ksettings.base.link_mode_masks_nwords =
++			ETHTOOL_LINK_MODE_MASK_NU32_56;
++		link_ksettings.base.master_slave_cfg =
++			MASTER_SLAVE_CFG_UNSUPPORTED;
++		link_ksettings.base.master_slave_state =
++			MASTER_SLAVE_STATE_UNSUPPORTED;
++		link_ksettings.base.rate_matching = RATE_MATCH_NONE;
++
++		return store_link_ksettings_for_user_56(useraddr,
++						       &link_ksettings);
++	}
++
+ 	if (__ETHTOOL_LINK_MODE_MASK_NU32
+ 	    != link_ksettings.base.link_mode_masks_nwords) {
+ 		/* wrong link mode nbits requested */
