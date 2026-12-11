@@ -520,10 +520,20 @@ static int en7581_dp_gdm1_get_link_ksettings(struct net_device *dev,
 	return 0;
 }
 
+/*
+ * S-11: RouterOS reads /interface ethernet statistics through
+ * ETHTOOL_GSSET_INFO + ETHTOOL_GSTATS on the interface netdev (REA
+ * FUN_00036814 @0x36814, FUN_00036914 @0x36914), not through the switch
+ * register ioctls.  The three GDM netdevs answer the same 126-entry block
+ * as the frozen switch.ko ports; en7581_ethstats.c owns the mapping.
+ */
 static const struct ethtool_ops en7581_dp_eth0_ethtool_ops = {
 	.get_drvinfo		= en7581_dp_gdm_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
 	.get_link_ksettings	= en7581_dp_gdm1_get_link_ksettings,
+	.get_sset_count		= en7581_ethstats_get_sset_count,
+	.get_strings		= en7581_ethstats_get_strings,
+	.get_ethtool_stats	= en7581_ethstats_get_stats,
 };
 
 static const struct ethtool_ops en7581_dp_eth1_ethtool_ops = {
@@ -531,6 +541,9 @@ static const struct ethtool_ops en7581_dp_eth1_ethtool_ops = {
 	.get_link		= ethtool_op_get_link,
 	.get_link_ksettings	= en7581_dp_gdm_get_link_ksettings,
 	.set_link_ksettings	= en7581_dp_gdm_set_link_ksettings,
+	.get_sset_count		= en7581_ethstats_get_sset_count,
+	.get_strings		= en7581_ethstats_get_strings,
+	.get_ethtool_stats	= en7581_ethstats_get_stats,
 };
 
 /* ------------------------------------------------------- open/stop glue */
@@ -990,6 +1003,10 @@ static const struct ethtool_ops en7581_dp_pon_ethtool_ops = {
 	.get_drvinfo		= en7581_dp_gdm_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
 	.get_link_ksettings	= en7581_dp_gdm_get_link_ksettings,
+	/* S-11: GDM2/PON MIB in the RouterOS 126-entry stat block. */
+	.get_sset_count		= en7581_ethstats_get_sset_count,
+	.get_strings		= en7581_ethstats_get_strings,
+	.get_ethtool_stats	= en7581_ethstats_get_stats,
 };
 
 /*

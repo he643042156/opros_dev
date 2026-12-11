@@ -8,10 +8,17 @@
  * skeleton (id 51, minimal ops); every slot below is either implemented in
  * en7581_gsw.c or deliberately left NULL per the design.
  *
- * Deliberate NULL slots (design section 7.2):
- *   set_isolation, set_mac_address, set_bridge (phase 1:
- *   membership reaches the chip through PCR/PVID ops), flush_vlan,
- *   self_test, ioctl, reserved_1a0, reserved_1a8.
+ * Slots filled by the backend_slots_vlan_20261211 wave (official
+ * Peridot parity: marvell_amethyst.ko type 35 fills the same four):
+ *   +0x068 set_mac_address   switch-wide MAC state (no GSW MAC register)
+ *   +0x098 set_bridge        0x89fe sub 2 bridge word; bit16 detach resets
+ *                            the port VLAN context
+ *   +0x0d0 flush_vlan        0x89fe sub 7 VID->MSTI record (VTU has no SID)
+ *   +0x190 self_test         ethtool register poke / bounded chip dump
+ *
+ * Deliberate NULL slots (design section 7.2 and official parity):
+ *   set_isolation, ioctl, reserved_1a0, reserved_1a8.  Official Peridot
+ *   also leaves set_isolation and ioctl NULL, so both stay NULL here.
  *   bond_flush/bond_add/bond_set_state are filled by C19 (below).
  *
  * Filled after the design baseline (each slot keeps its frozen offset):
@@ -180,6 +187,30 @@ static void en7581_ops_update_mc_flooding(struct switch_mac *mac)
 	en7581_gsw_update_mc_flooding(mac);
 }
 
+
+/* ------------------------------------ backend_slots_vlan_20261211 slots */
+
+static int en7581_ops_set_mac_address(struct switch_port *port,
+				      const u8 *addr)
+{
+	return en7581_gsw_set_mac_address(port, addr);
+}
+
+static int en7581_ops_set_bridge(struct switch_mac *mac, u32 *bridge)
+{
+	return en7581_gsw_set_bridge(mac, bridge);
+}
+
+static int en7581_ops_flush_vlan(struct switch_mac *mac, u32 bond, u16 vid)
+{
+	return en7581_gsw_flush_vlan(mac, bond, vid);
+}
+
+static void en7581_ops_self_test(struct switch_mac *mac, u32 flags,
+				 u32 reserved, u32 len, u32 data_low)
+{
+	en7581_gsw_self_test(mac, flags, reserved, len, data_low);
+}
 /* ------------------------------------------------------------ lifecycle */
 
 static int en7581_ops_init(struct switch_mac *mac)
@@ -327,6 +358,10 @@ struct switch_type en7581_switch_type = {
 
 	/* Implemented slots (design section 7.2). */
 	.set_switched		= en7581_ops_set_switched,
+	.set_mac_address	= en7581_ops_set_mac_address,
+	.set_bridge		= en7581_ops_set_bridge,
+	.flush_vlan		= en7581_ops_flush_vlan,
+	.self_test		= en7581_ops_self_test,
 	.set_enabled		= en7581_ops_set_enabled,
 	.port_xmit		= en7581_ops_port_xmit,
 	.port_xmit_fast		= en7581_ops_port_xmit_fast,
@@ -365,17 +400,12 @@ struct switch_type en7581_switch_type = {
 	.update_stats		= en7581_ops_update_stats,
 
 	/*
-	 * Deliberate NULL slots.  The design leaves these unset exactly as
-	 * the vendor alder instance did; see the file header for the list.
-	 * set_bridge is NULL in phase 1: bridge membership is applied
-	 * through the PCR/PVID operations above.  fdb_get is implemented
-	 * below (0x89FE sub 11); the vendor only wired that slot for its
-	 * Marvell variants, so the ATU variant body is the Airoha ATU key
-	 * probe described in en7581_gsw_fdb_get().
-	 *
-	 * The C1/C2/C4 slots named in the file header are NOT NULL any
-	 * more and must not be listed here; only the slots above stay
-	 * deliberate NULLs.
+	 * Deliberate NULL slots, official-parity checked: set_isolation and
+	 * ioctl are NULL in the official Peridot backend too
+	 * (peridot_ops_coverage.tsv), and reserved_1a0/reserved_1a8 are the
+	 * unclaimed netlink hooks (official Core dispatches there; every
+	 * official backend leaves them NULL).  fdb_get is implemented below
+	 * (0x89FE sub 11) as the Airoha ATU key probe.
 	 */
 
 	.phy_ops_store		= {

@@ -638,6 +638,22 @@ static int en7581_probe(struct platform_device *pdev)
 		 "%s ready: switch0 id=%u variant=%u ports=%u CPU port GSW6 -> GDM1\n",
 		 EN7581_FP_NAME, fp->mac->id, fp->mac->variant,
 		 fp->mac->port_count);
+
+	/*
+	 * S-11 board-side machine gate.  The three backend GDM netdevs now
+	 * answer the RouterOS 126-slot ETHTOOL_GSTATS block from their FE GDM
+	 * MIB, so /interface ethernet print stats has values for all six
+	 * ports.  REA: official net uses ETHTOOL_GSSET_INFO/GSTATS on the
+	 * interface, not the 0x89f8 switch-register channel.
+	 */
+	dev_info(&pdev->dev,
+		 "%s: GDM/PON port model registered: ids gdm1,gdm4,gdm2 eth0=%s eth1=%s eth5=%s (RouterOS 126-slot ethtool stats block)\n",
+		 EN7581_FP_NAME,
+		 fp->eth_gdm[EN7581_GDM1_IDX - 1] ?
+			fp->eth_gdm[EN7581_GDM1_IDX - 1]->name : "absent",
+		 fp->eth_gdm[EN7581_GDM4_IDX - 1] ?
+			fp->eth_gdm[EN7581_GDM4_IDX - 1]->name : "absent",
+		 fp->pon_dev ? fp->pon_dev->name : "absent");
 	return 0;
 
 err_dp:

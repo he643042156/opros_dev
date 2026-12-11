@@ -379,6 +379,19 @@ struct en7581_fp {
 	u32			mirror_rx;
 	u32			mirror_tx;
 
+	/*
+	 * [A] Backend-slot state (backend_slots_vlan_20261211 wave).
+	 * sw_mac is the last MAC accepted by type->set_mac_address();
+	 * bridge_flags/igmp_snoop mirror the last type->set_bridge() word;
+	 * vid_stid records flush_vlan() VID->MSTI assignments (the EN7581
+	 * VTU has no SID field, see en7581_gsw_flush_vlan()).  Guarded by
+	 * gsw_lock.
+	 */
+	u8			sw_mac[6];		/* [A] switch MAC (software state) */
+	u32			bridge_flags;		/* [A] last set_bridge word */
+	u8			vid_stid[4096];		/* [A] VID -> MSTI assignment */
+	bool			igmp_snoop;		/* [A] bridge bit19 */
+
 	struct device_node	*napi_node;	/* [2] dummy napi netdev */
 };
 
@@ -511,6 +524,19 @@ void en7581_gsw_qemu_set_fp(struct en7581_fp *fp);
 
 
 /* WP5 (data plane/phy) */
+/*
+ * S-11: RouterOS ethernet statistics for the GDM netdevs.  The three
+ * callbacks answer the ETHTOOL_GSSET_INFO/ETHTOOL_GSTATS contract with the
+ * frozen switch.ko 0x3f0-byte block (2 validity words + 124 counters) and
+ * fill it from the FE GDM MIB.  Implemented in en7581_ethstats.c.
+ */
+struct ethtool_stats;
+int en7581_ethstats_get_sset_count(struct net_device *dev, int sset);
+void en7581_ethstats_get_strings(struct net_device *dev, u32 stringset,
+				 u8 *data);
+void en7581_ethstats_get_stats(struct net_device *dev,
+			       struct ethtool_stats *stats, u64 *data);
+
 int en7581_dp_init(struct en7581_fp *fp);
 void en7581_dp_cleanup(struct en7581_fp *fp);
 int en7581_dp_open(struct en7581_fp *fp);

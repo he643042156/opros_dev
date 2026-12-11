@@ -56,6 +56,21 @@
 #include <net/bonding.h>
 
 #include "en7581_gsw.h"
+#include "en7581_slots_logic.h"
+
+/* The harness tests these pure helpers; keep them in sync with
+ * the real register macros here (compile-time only). */
+static_assert(EN7581_GSW_WINDOW_LIMIT == EN7581_GSW_REG_MAX + 4);
+static_assert(EN7581_VTU_IVL_MAC == IVL_MAC);
+static_assert(EN7581_VTU_VTAG_EN == VTAG_EN);
+static_assert(EN7581_VTU_FID_BRIDGED == EN7581_GSW_FID_BRIDGED);
+static_assert(EN7581_PVC_VLAN_UNAWARE ==
+	      (VLAN_ATTR(EN7581_GSW_VLAN_TRANSPARENT) |
+	       PVC_EG_TAG(EN7581_GSW_VLAN_EG_CONSISTENT) |
+	       EN7581_GSW_VLAN_ACC_ALL));
+static_assert((0x04u << 16) == PORT_MEM(0x04));
+static_assert((1u << 1) == FID(1));
+static_assert((0x3u << 4) == ETAG_CTRL_P(2, 3));
 
 /* ------------------------------------------------------------- state */
 
@@ -749,10 +764,9 @@ static int gsw_vlan_update(struct en7581_fp *fp, u16 vid, u8 port, u8 egress,
 	members = (v1 >> PORT_MEM_SHFT) & PORT_MEM_MASK;
 	if (add) {
 		members |= BIT(port);
-		v1 = IVL_MAC | VTAG_EN | PORT_MEM(members) |
-		     FID(EN7581_GSW_FID_BRIDGED) | VLAN_VALID;
-		v2 &= ~ETAG_CTRL_P_MASK(port);
-		v2 |= ETAG_CTRL_P(port, egress);
+		v1 = en7581_vtu_vawd1(members, EN7581_GSW_FID_BRIDGED,
+					    true);
+		v2 = en7581_vtu_vawd2_member(v2, port, egress);
 	} else {
 		members &= ~BIT(port);
 		if (members) {
@@ -762,7 +776,7 @@ static int gsw_vlan_update(struct en7581_fp *fp, u16 vid, u8 port, u8 egress,
 			v1 = 0;
 			v2 = 0;
 		}
-		v2 &= ~ETAG_CTRL_P_MASK(port);
+		v2 = en7581_vtu_vawd2_member(v2, port, 0);
 	}
 
 	gsw_wr(fp, MT7530_VAWD1, v1);
@@ -1878,6 +1892,258 @@ int en7581_gsw_port_set_vlan_opts(struct switch_port *port, u32 flags)
 	spin_unlock_irqrestore(&fp->gsw_lock, lflags);
 
 	return 0;
+}
+
+
+/* ---------------------------------------------- backend_slots_vlan slots */
+
+/*
+ * en7581_gsw_set_mac_address - type->set_mac_address (+0x68).
+ *
+ * Official reference: mv88e6xxx_set_mac_address (marvell_amethyst.ko REA
+ * 0x100d88) is upstream mv88e6xxx_g2_set_switch_mac(): it writes the
+ * chip-global six-byte MV88E6XXX_G2_SWITCH_MAC register one indexed byte at
+ * a time and ignores the port id.  The EN7581 GSW has no switch- or
+ * port-level MAC address register - the MT7531 register map stores MAC
+ * addresses only in the ATU (MT7531 RM s2.4.1 "MAC Address Table"), and the
+ * in-tree mt7530 driver exposes no MAC programming hook - so the slot
+ * validates the address and keeps the requested value in backend state.
+ * The frozen core updates the port net_device address itself right after
+ * this call (switch_port_set_mac_address()).
+ */
+int en7581_gsw_set_mac_address(struct switch_port *port, const u8 *addr)
+{
+	struct en7581_fp *fp;
+	unsigned long flags;
+
+	if (!port)
+		return -EINVAL;
+	fp = gsw_fp_for_mac(port->mac);
+	if (!fp)
+		return -ENODEV;
+	if (!en7581_mac_usable(addr))
+		return -EADDRNOTAVAIL;
+
+	spin_lock_irqsave(&fp->gsw_lock, flags);
+	memcpy(fp->sw_mac, addr, ETH_ALEN);
+	spin_unlock_irqrestore(&fp->gsw_lock, flags);
+
+	pr_debug(EN7581_FP_NAME ": switch MAC %pM stored (GSW has no MAC register)\n",
+		 addr);
+	return 0;
+}
+
+/* Caller holds fp->gsw_lock.  mt7530_port_set_vlan_unaware() equivalent. */
+static void gsw_port_vlan_unaware_locked(struct en7581_fp *fp, u8 id)
+{
+	struct en7581_gsw_port_state *st = &gsw_ports[id];
+
+	st->pvid = 0;
+	st->frame_types = EN7581_GSW_VLAN_ACC_ALL;
+	st->vlan_filtering = false;
+
+	gsw_rmw(fp, MT7530_PCR_P(id), PCR_PORT_VLAN_MASK,
+		EN7581_GSW_PORT_MATRIX_MODE);
+	gsw_rmw(fp, MT7530_PVC_P(id),
+		VLAN_ATTR_MASK | PVC_EG_TAG_MASK | ACC_FRM_MASK,
+		en7581_pvc_vlan_unaware());
+	gsw_rmw(fp, MT7530_PPBV1_P(id), G0_PORT_VID_MASK, G0_PORT_VID_DEF);
+}
+
+/*
+ * en7581_gsw_set_bridge - type->set_bridge (+0x98).
+ *
+ * Official reference: mv88e6xxx_set_bridge (REA 0x101e18).  The official
+ * userspace (nova/bin/bridge2 FUN_00029078, called from FUN_0005132c and
+ * FUN_00051388) sends one 32-bit bridge word through switch_ioctl 0x89fe
+ * sub 2; the frozen core stores it in mac->bridge_id and calls this slot.
+ * Official bit semantics, decoded from the Peridot body:
+ *
+ *   bit16  bridge attached; when clear Peridot resets the port VLAN
+ *          context through its default-port helper.
+ *   bit19  per-port IGMP/MLD snooping (port CTL0 0x400 write).
+ *   bit20..22 6393X L2 policy pointer updates (the 01:80:C2 BPDU
+ *          policy tables; not representable on this GSW).
+ *   bit23  read by the frozen core to gate bond_add/bond_flush.
+ *
+ * EN7581 mapping: bit16 clear restores the VLAN-unaware port defaults
+ * (PCR matrix mode, PVC transparent/consistent/accept-all, PVID 0, cached
+ * PVID/frame types cleared).  Per-port VLAN-aware mode is driven separately
+ * by 0x89fe sub 6 -> port_set_vlan_opts(), exactly as the official Marvell
+ * backend uses port_8021q mode there; this slot must not invent a second
+ * control.  The GSW has no IGMP-snoop enable bit (MDB entries are offloaded
+ * by +0xd8 mdb_set/ATU) and no L2 policy table; bits19..22 are recorded in
+ * fp->bridge_flags for the debug surface and have no register write.
+ */
+int en7581_gsw_set_bridge(struct switch_mac *mac, u32 *bridge)
+{
+	struct en7581_fp *fp = gsw_fp_for_mac(mac);
+	struct en7581_bridge_decoded d;
+	unsigned long flags;
+	u32 b;
+	u8 i;
+
+	if (!fp || !bridge)
+		return -EINVAL;
+
+	b = *bridge;
+	d = en7581_bridge_decode(b);
+
+	spin_lock_irqsave(&fp->gsw_lock, flags);
+	fp->bridge_flags = b;
+	fp->igmp_snoop = d.igmp_snoop;
+
+	if (!d.bridged) {
+		for (i = 0; i < EN7581_GSW_NUM_PORTS; i++) {
+			if (!(EN7581_GSW_USER_PMAP & BIT(i)))
+				continue;
+			gsw_port_vlan_unaware_locked(fp, i);
+		}
+	}
+	spin_unlock_irqrestore(&fp->gsw_lock, flags);
+
+	pr_debug(EN7581_FP_NAME
+		 ": bridge flags %08x (bridged=%u igmp=%u policy=%u)\n",
+		 b, d.bridged, d.igmp_snoop, d.policy_update);
+	return 0;
+}
+
+/*
+ * en7581_gsw_flush_vlan - type->flush_vlan (+0xd0).
+ *
+ * Official reference: mv88e6xxx_msti_set (REA 0x101b40).  It records the
+ * VID -> MSTI byte in the FDB container and, when the VTU entry exists,
+ * writes the six-bit SID (G1 VTU_SID) and commits it with VTU_LOAD_PURGE;
+ * the switch_ioctl 0x89fe sub 7 range loop supplies {start,end,bond} and
+ * calls this slot once per VID with bond = arg >> 24.
+ *
+ * The MT7531-family VTU has no SID/STU field: its per-port STP state is
+ * indexed by FID in MT7530_SSP_P(), not by VLAN (MT7531 RM s2.4.2; FID is
+ * three bits, so re-keying each VLAN to a private FID would also break the
+ * bridged-FID ATU entries).  The backend therefore records the assignment
+ * in fp->vid_stid[] for diagnostics and leaves the VTU entry on the bridged
+ * FID.  No official userspace producer exists for sub 7 (see the campaign
+ * report Part C), so this limitation is not reachable from the official
+ * control plane.
+ */
+int en7581_gsw_flush_vlan(struct switch_mac *mac, u32 bond, u16 vid)
+{
+	struct en7581_fp *fp = gsw_fp_for_mac(mac);
+	unsigned long flags;
+	u8 stid;
+
+	if (!fp)
+		return -ENODEV;
+	if (vid > 4094)
+		return -EINVAL;
+
+	stid = en7581_msti_from_bond(bond);
+
+	spin_lock_irqsave(&fp->gsw_lock, flags);
+	fp->vid_stid[vid] = stid;
+	spin_unlock_irqrestore(&fp->gsw_lock, flags);
+
+	pr_debug(EN7581_FP_NAME ": vid %u assigned to MSTI %u (recorded only)\n",
+		 vid, stid);
+	return 0;
+}
+
+/* One bounded register line for the self-test dump. */
+static void gsw_selftest_reg(struct en7581_fp *fp, const char *tag, u32 reg)
+{
+	if (!gsw_valid_off(fp, reg))
+		return;
+	pr_info(EN7581_FP_NAME ": %s[%04x] = %08x\n", tag, reg,
+		gsw_rd(fp, reg));
+}
+
+/*
+ * en7581_gsw_self_test - type->self_test (+0x190).
+ *
+ * Official reference: mv88e6xxx_debug (REA 0x1035d8), reached from the
+ * switch0 netdev ethtool .self_test through switch_self_test() with
+ * (mac, test->flags, test->reserved, test->len, 0).
+ *
+ *   flags bit4  register poke: reserved selects the register, len is the
+ *               write value; the official body reads, writes, reads again
+ *               and prints both reads to dmesg.
+ *   flags bit3  full diagnostic dump to dmesg.  The EN7581 dump below is
+ *               bounded (per-port control registers plus a 16-entry VTU
+ *               sample; complete ATU/VTU snapshots already exist on
+ *               0x89FB/0x89FC and debugfs) instead of the Marvell 75-MIB /
+ *               4K-table flood.
+ *
+ * The len != 0 write guard is a deliberate safety deviation from the
+ * official unconditional write: ethtool passes len = number of test
+ * results, and a zero-length request must not clear an arbitrary register.
+ */
+void en7581_gsw_self_test(struct switch_mac *mac, u32 flags, u32 reserved,
+			  u32 len, u32 data_low)
+{
+	struct en7581_fp *fp = gsw_fp_for_mac(mac);
+	unsigned long lflags;
+	u32 i, shown;
+	u16 vid;
+
+	(void)data_low;	/* 6.18 UAPI has no fifth ethtool_test word */
+
+	if (!fp)
+		return;
+
+	if (flags & BIT(4)) {
+		u32 reg = reserved & 0xffff;
+
+		if (en7581_selftest_poke_valid(reserved) &&
+		    gsw_valid_off(fp, reg)) {
+			spin_lock_irqsave(&fp->gsw_lock, lflags);
+			pr_info(EN7581_FP_NAME ": rd reg %08x: %08x\n",
+				reg, gsw_rd(fp, reg));
+			if (len) {
+				gsw_wr(fp, reg, len);
+				pr_info(EN7581_FP_NAME ": wr reg %08x: %08x\n",
+					reg, len);
+				pr_info(EN7581_FP_NAME ": rd reg %08x: %08x\n",
+					reg, gsw_rd(fp, reg));
+			}
+			spin_unlock_irqrestore(&fp->gsw_lock, lflags);
+		} else {
+			pr_info(EN7581_FP_NAME
+				": self-test register poke out of range: %08x\n",
+				reserved);
+		}
+	}
+
+	if (flags & BIT(3)) {
+		spin_lock_irqsave(&fp->gsw_lock, lflags);
+		pr_info(EN7581_FP_NAME ": self-test dump, bridge flags %08x\n",
+			fp->bridge_flags);
+		for (i = 0; i < EN7581_GSW_NUM_PORTS; i++) {
+			u32 pcr = gsw_rd(fp, MT7530_PCR_P(i));
+			u32 pvc = gsw_rd(fp, MT7530_PVC_P(i));
+			u32 pvid = gsw_rd(fp, MT7530_PPBV1_P(i));
+			u32 ssp = gsw_rd(fp, MT7530_SSP_P(i));
+
+			pr_info(EN7581_FP_NAME
+				": port%u pcr=%08x pvc=%08x pvid=%08x ssp=%08x\n",
+				i, pcr, pvc, pvid, ssp);
+		}
+		gsw_selftest_reg(fp, "mfc", MT753X_MFC);
+		gsw_selftest_reg(fp, "vtcr", MT7530_VTCR);
+		for (vid = 0, shown = 0; vid < 16 && shown < 16; vid++) {
+			u32 v1;
+
+			if (gsw_vlan_cmd(fp, EN7581_GSW_VTCR_RD_VID, vid))
+				continue;
+			v1 = gsw_rd(fp, MT7530_VAWD1);
+			if (!(v1 & VLAN_VALID))
+				continue;
+			pr_info(EN7581_FP_NAME
+				": vtu vid%u vawd1=%08x vawd2=%08x\n",
+				vid, v1, gsw_rd(fp, MT7530_VAWD2));
+			shown++;
+		}
+		spin_unlock_irqrestore(&fp->gsw_lock, lflags);
+	}
 }
 
 int en7581_gsw_fdb_set(struct switch_mac *mac, u32 port, u8 flags, void *fdb)

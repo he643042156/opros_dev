@@ -341,6 +341,12 @@ int en7581_gsw_port_add_vlan(struct switch_mac *mac,
 int en7581_gsw_port_del_vlan(struct switch_mac *mac,
 			     struct switch_port *port, u16 vid);
 int en7581_gsw_port_set_vlan_opts(struct switch_port *port, u32 flags);
+/* [A] backend_slots_vlan_20261211: +0x68/+0x98/+0xd0/+0x190 slots. */
+int en7581_gsw_set_mac_address(struct switch_port *port, const u8 *addr);
+int en7581_gsw_set_bridge(struct switch_mac *mac, u32 *bridge);
+int en7581_gsw_flush_vlan(struct switch_mac *mac, u32 bond, u16 vid);
+void en7581_gsw_self_test(struct switch_mac *mac, u32 flags, u32 reserved,
+			  u32 len, u32 data_low);
 int en7581_gsw_fdb_set(struct switch_mac *mac, u32 port, u8 flags, void *fdb);
 int en7581_gsw_fdb_get(struct switch_mac *mac, const u8 *key, void *out);
 /* [C2] 0x89F2/0x89F3 rate limit: +0x48 set_bandwidth slot. */
