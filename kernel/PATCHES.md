@@ -339,3 +339,50 @@ cp <repo>/kernel/config/xg-040g-md-realdev-k149.config .config   # #149 晋级�
   nwords=0→-4，nwords=4→4；#150：nwords=3→-4/零基座/掩码区未触碰）；Boot #82 官方 CLI 显示
   ether2 10Gbps/full、ether3/lan2/lan3/lan4 1Gbps/full。详见
   `opros_build/docs/campaign/iface_status_fix_20261210/`。
+
+## 8. 内核 #153（2026-12-11 NETFIX-MECH 配置并集）
+
+- 口径：**#153 = #152 源码 + 补丁 `0015-netfix-config-union.patch` + `config/xg-040g-md-realdev-k153.config`**；
+  本波为纯配置并集，内核源码零改动（模块侧改动见 `opros_dev/modules/en7581_fp/en7581_dp.c` 的 GDM pause ethtool）。
+- 背景（S-15；seed REA `XG040G-NET-SEED-REA`）：官方 net 模块表 T2（`0x1d2cb0`）按名请求
+  `kernel/net/sched/sch_codel.ko`、`kernel/net/netfilter/xt_tcpmss.ko`、`xt_helper.ko`、
+  `xt_realm.ko`、`kernel/net/ipv6/netfilter/ip6t_NPT.ko`；我方对应符号均为 n。
+- 配置并集（5 项，均 `=m`）：`NET_SCH_CODEL`、`NETFILTER_XT_MATCH_TCPMSS`、
+  `NETFILTER_XT_MATCH_HELPER`、`NETFILTER_XT_MATCH_REALM`、`IP6_NF_TARGET_NPT`。
+  `NET_SCH_FQ_CODEL=y`、`NET_SCH_CAKE=m` 保持不变（无 delta）。
+- 补丁 0015（`17f01c7dd9beb9af21a593dd7166efd0d0d8ade17b1fa24f34561ec270d3e3f5`）：
+  k150 → k153 的 5 符号统一 diff；应用到 k150 副本逐字节得到 k153 配置（`8f29086d…`），
+  可 `patch -p1 -R` 回退。
+- 身份（ax3lab，同工具链/路径复现）：
+  - `Image.gz` sha256 `c898f2708ffc36f0dbc771f2bbb960f26c48ba77b712b3fa48f087ba4c5f3821` / 17,092,557 B
+  - `Image` sha256 `25eb3e1223b5d15b8b924a19a29674096c3f3146e114ff760b92ca62eb927ae1`
+  - `vmlinux` sha256 `f2bc4e15e0c06a518f43b16f3b0a9e3056ba9964ad8277efe1991179a4be4f55`
+  - `System.map` sha256 `43d5d9669072f63ecfb7597b718e6fbc1e053cb1774ef3f87de77a4b26ee2fb0`
+  - `Module.symvers` sha256 `d2af9a22e33ced2d2ba1e5b3e7fd20851feff35819e6df5268ed16b4cd196530`（零变化，OOT 集兼容）
+  - `.config` sha256 `8f29086d060c9d344bd19fc7f9e16294963c2e05920036fd2570cdb86c1a9150`
+  - banner `#153 SMP Fri Dec 11 17:02:02 CST 2026`（`KBUILD_BUILD_VERSION=153`）
+- 依据：`opros_build/docs/campaign/netfix_mech_20261211/`（报告、QEMU 证据、可复现 initrd 装配脚本）。
+
+## 9. 内核 #154（2026-12-11 IPsec xfrm 官方属性 ABI 修复）
+
+- 口径：**#154 = NETFIX #153 配置 + 补丁 0016-xfrm-official-attr-abi.patch**；源码基
+  linux-6.18.60-151-src（#152 源码，NETFIX 未改内核源码），配置
+  config/xg-040g-md-realdev-k153.config（8f29086d，与 #153 逐字节相同）；工具链
+  aarch64-openwrt-linux-musl-gcc 14.4.0 toolchain-15f71509c9。
+- 依据（R-01/S-10）：官方 5.6.3-mtk GPL 树 include/uapi/linux/xfrm.h 将
+  xfrm_address_t 标 packed、xfrm_usersa_info/xfrm_userpolicy_info 标 aligned(8)；
+  32 位 ipsec 守护进程实测报文 XFRMA_TMPL 的 saddr 在偏移 26（mainline 28），
+  XFRMA_ENCAP 载荷 22 B（mainline 24）。官方内核即以该布局收发。
+- 补丁行为（net/xfrm/xfrm_user.c）：compat(32 位) 发送者的 XFRMA_TMPL 就地规范化
+  saddr 26->28（64 B/条，长度不变）；XFRMA_ENCAP 双布局接受（22 vendor / 24 mainline）
+  并在消费侧转换；compat 发送者的 GETPOLICY/DELPOLICY 在 nlmsg_len >= 184 时以
+  sizeof(xfrm_userpolicy_info)(168) 为 hdrlen 解析，消除 104 B 误解析告警（handler
+  读取的前 64 字节语义不变）。
+- 身份（ax3lab，同工具链/配置）：Image.gz d3c4a55c…（17,094,604 B）、Image b16d9089…、
+  vmlinux 9627be28…、System.map 34e7801a…、.config 8f29086d…；banner
+  "#154 SMP Fri Dec 11 17:34:23 CST 2026"；独立 patch sha256 33d80035…。
+- 验证：QEMU 双实例（S-5）隧道双向 ping 0% 丢包、双向 ESP SA SEEN-TRAFFIC
+  （336 B/6 包，两端一致）、内核 0 条 netlink leftover；transport 策略回归 216 B/6 包、
+  0% 丢包；负对照（#152 源码+诊断 #900）100% 丢包、单向计数、3x104 B leftover。
+  报告 docs/campaign/ipsec_xfrm_20261211/ipsec_xfrm_20261211.md。
+- 应用/回退：patch -p1 < 0016-…（dry-run rc=0）；patch -p1 -R 回退。

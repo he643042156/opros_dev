@@ -1,0 +1,162 @@
+--- a/net/xfrm/xfrm_user.c
++++ b/net/xfrm/xfrm_user.c
+@@ -35,6 +35,78 @@
+ #endif
+ #include <linux/unaligned.h>
+ 
++
++/* RouterOS 7.x 32-bit userland is compiled against a vendor uapi that marks
++ * xfrm_address_t as packed.  The official 5.6.3-based kernel was built from
++ * that same header, so the official exchange layout is:
++ *
++ *   struct xfrm_user_tmpl   : saddr at offset 26 (mainline: 28), size 64
++ *   struct xfrm_encap_tmpl  : encap_oa at offset 6 (mainline: 8), size 22
++ *                             (mainline: 24)
++ *
++ * The 32-bit ipsec daemon sends the vendor layout.  Accept both the vendor
++ * and the mainline layout so native (64-bit) senders keep mainline
++ * semantics (dual-accept).
++ */
++#define XFRM_ENCAP_TMPL_ROS_LEN	22
++
++static int xfrm_encap_attr_validate(const struct nlattr *nla,
++				    struct netlink_ext_ack *extack)
++{
++	int len = nla_len(nla);
++
++	if (len == sizeof(struct xfrm_encap_tmpl) ||
++	    len == XFRM_ENCAP_TMPL_ROS_LEN)
++		return 0;
++
++	NL_SET_ERR_MSG(extack, "Invalid XFRMA_ENCAP length");
++	return -EINVAL;
++}
++
++static struct xfrm_encap_tmpl *xfrm_encap_alloc(const struct nlattr *attr)
++{
++	struct xfrm_encap_tmpl *encap;
++	const u8 *raw = nla_data(attr);
++
++	if (nla_len(attr) == sizeof(*encap))
++		return kmemdup(raw, sizeof(*encap), GFP_KERNEL);
++
++	if (nla_len(attr) != XFRM_ENCAP_TMPL_ROS_LEN)
++		return ERR_PTR(-EINVAL);
++
++	encap = kzalloc(sizeof(*encap), GFP_KERNEL);
++	if (!encap)
++		return ERR_PTR(-ENOMEM);
++	memcpy(&encap->encap_type, raw, sizeof(encap->encap_type));
++	memcpy(&encap->encap_sport, raw + 2, sizeof(encap->encap_sport));
++	memcpy(&encap->encap_dport, raw + 4, sizeof(encap->encap_dport));
++	memcpy(&encap->encap_oa, raw + 6, sizeof(encap->encap_oa));
++	return encap;
++}
++
++/* Normalize RouterOS packed xfrm_user_tmpl records in place: move saddr
++ * from byte 26 to byte 28 (mainline layout).  Record size stays 64.
++ */
++static void xfrm_ros_tmpl_fixup(struct nlattr *attr)
++{
++	size_t tlen = sizeof(struct xfrm_user_tmpl);
++	u8 *base = nla_data(attr);
++	int len = nla_len(attr);
++	int i;
++
++	if (!len || len % tlen)
++		return;
++
++	for (i = 0; i < len / tlen; i++) {
++		u8 *t = base + i * tlen;
++		u8 saddr[sizeof(xfrm_address_t)];
++
++		memcpy(saddr, t + 26, sizeof(saddr));
++		memset(t + 26, 0, 2);
++		memcpy(t + 28, saddr, sizeof(saddr));
++	}
++}
++
+ static struct sock *xfrm_net_nlsk(const struct net *net, const struct sk_buff *skb)
+ {
+ 	/* get the source of this request, see netlink_unicast_kernel */
+@@ -904,10 +976,12 @@
+ 	copy_from_user_state(x, p);
+ 
+ 	if (attrs[XFRMA_ENCAP]) {
+-		x->encap = kmemdup(nla_data(attrs[XFRMA_ENCAP]),
+-				   sizeof(*x->encap), GFP_KERNEL);
+-		if (x->encap == NULL)
++		x->encap = xfrm_encap_alloc(attrs[XFRMA_ENCAP]);
++		if (IS_ERR(x->encap)) {
++			err = PTR_ERR(x->encap);
++			x->encap = NULL;
+ 			goto error;
++		}
+ 	}
+ 
+ 	if (attrs[XFRMA_COADDR]) {
+@@ -3135,10 +3209,12 @@
+ 		return 0;
+ 
+ 	if (attrs[XFRMA_ENCAP]) {
+-		encap = kmemdup(nla_data(attrs[XFRMA_ENCAP]),
+-				sizeof(*encap), GFP_KERNEL);
+-		if (!encap)
+-			return -ENOMEM;
++		encap = xfrm_encap_alloc(attrs[XFRMA_ENCAP]);
++		if (IS_ERR(encap)) {
++			err = PTR_ERR(encap);
++			encap = NULL;
++			goto error;
++		}
+ 	}
+ 
+ 	if (attrs[XFRMA_IF_ID])
+@@ -3327,7 +3403,8 @@
+ 	[XFRMA_ALG_AUTH]	= { .len = sizeof(struct xfrm_algo) },
+ 	[XFRMA_ALG_CRYPT]	= { .len = sizeof(struct xfrm_algo) },
+ 	[XFRMA_ALG_COMP]	= { .len = sizeof(struct xfrm_algo) },
+-	[XFRMA_ENCAP]		= { .len = sizeof(struct xfrm_encap_tmpl) },
++	[XFRMA_ENCAP]		= NLA_POLICY_VALIDATE_FN(NLA_BINARY,
++						  xfrm_encap_attr_validate, 0),
+ 	[XFRMA_TMPL]		= { .len = sizeof(struct xfrm_user_tmpl) },
+ 	[XFRMA_SEC_CTX]		= { .len = sizeof(struct xfrm_user_sec_ctx) },
+ 	[XFRMA_LTIME_VAL]	= { .len = sizeof(struct xfrm_lifetime_cur) },
+@@ -3492,11 +3569,34 @@
+ 		goto err;
+ 	}
+ 
+-	err = nlmsg_parse_deprecated(nlh, xfrm_msg_min[type], attrs,
+-				     link->nla_max ? : XFRMA_MAX,
+-				     link->nla_pol ? : xfrma_policy, extack);
++	{
++		int minlen = xfrm_msg_min[type];
++
++		/* RouterOS 7.26 32-bit ipsec daemon sends GETPOLICY/DELPOLICY
++		 * with a full struct xfrm_userpolicy_info fixed part (168 B)
++		 * instead of xfrm_userpolicy_id (64 B).  Consume the complete
++		 * fixed part so its tail is not misparsed as attributes
++		 * (mainline logs "netlink: 104 bytes leftover").
++		 */
++		if (in_compat_syscall() &&
++		    (nlh->nlmsg_type == XFRM_MSG_GETPOLICY ||
++		     nlh->nlmsg_type == XFRM_MSG_DELPOLICY) &&
++		    nlh->nlmsg_len >= nlmsg_msg_size(sizeof(struct xfrm_userpolicy_info)))
++			minlen = sizeof(struct xfrm_userpolicy_info);
++
++		err = nlmsg_parse_deprecated(nlh, minlen, attrs,
++					     link->nla_max ? : XFRMA_MAX,
++					     link->nla_pol ? : xfrma_policy, extack);
++	}
+ 	if (err < 0)
+ 		goto err;
++
++	/* Official RouterOS sends the vendor packed xfrm_user_tmpl layout
++	 * (saddr at offset 26) from its 32-bit daemon; normalize it for the
++	 * mainline policy/template consumers.
++	 */
++	if (in_compat_syscall() && attrs[XFRMA_TMPL])
++		xfrm_ros_tmpl_fixup(attrs[XFRMA_TMPL]);
+ 
+ 	if (!link->nla_pol || link->nla_pol == xfrma_policy) {
+ 		err = xfrm_reject_unused_attr((type + XFRM_MSG_BASE), attrs, extack);
