@@ -1,0 +1,50 @@
+--- a/arch/arm64/boot/dts/airoha/en7581-xg-040g-md-fp.dts
++++ b/arch/arm64/boot/dts/airoha/en7581-xg-040g-md-fp.dts
+@@ -465,6 +465,7 @@
+ 		compatible = "gpio-leds";
+ 
+ 		led_power_green: led-0 {
++			label = "user-led";
+ 			color = <LED_COLOR_ID_GREEN>;
+ 			function = LED_FUNCTION_POWER;
+ 			gpios = <&en7581_pinctrl 17 GPIO_ACTIVE_LOW>;
+@@ -472,6 +473,7 @@
+ 		};
+ 
+ 		led-1 {
++			label = "eth5-led";
+ 			color = <LED_COLOR_ID_GREEN>;
+ 			function = LED_FUNCTION_WAN;
+ 			gpios = <&en7581_pinctrl 18 GPIO_ACTIVE_LOW>;
+@@ -480,6 +482,7 @@
+ 		};
+ 
+ 		led-2 {
++			label = "fault-led";
+ 			color = <LED_COLOR_ID_RED>;
+ 			function = LED_FUNCTION_WAN;
+ 			gpios = <&en7581_pinctrl 19 GPIO_ACTIVE_LOW>;
+@@ -488,6 +491,7 @@
+ 		};
+ 
+ 		led-3 {
++			label = "eth5-led1";
+ 			color = <LED_COLOR_ID_GREEN>;
+ 			function = LED_FUNCTION_WAN_ONLINE;
+ 			gpios = <&en7581_pinctrl 20 GPIO_ACTIVE_LOW>;
+@@ -495,6 +499,7 @@
+ 		};
+ 
+ 		led-4 {
++			label = "led4";
+ 			color = <LED_COLOR_ID_GREEN>;
+ 			function = LED_FUNCTION_USB;
+ 			function-enumerator = <2>;
+@@ -504,6 +509,7 @@
+ 		};
+ 
+ 		led-5 {
++			label = "led5";
+ 			color = <LED_COLOR_ID_GREEN>;
+ 			function = LED_FUNCTION_USB;
+ 			function-enumerator = <1>;
