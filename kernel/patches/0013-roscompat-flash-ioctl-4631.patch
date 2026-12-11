@@ -1,0 +1,107 @@
+--- roscompat_flash.c.orig	2026-12-11 08:03:33.793922700 +0000
++++ roscompat_flash.c	2026-12-11 08:05:40.943175000 +0000
+@@ -13,6 +13,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/sched.h>
+ 
+ #include "roscompat.h"
+ 
+@@ -69,9 +70,22 @@
+ #define RS_FLASH_READ_INFO32	0x80204605	/* _IOR('F', 5, 32) */
+ #define RS_FLASH_RW4		0xc0044626	/* _IOWR('F', 38, 4) */
+ #define RS_FLASH_CTL_2B		0x462b		/* _IO('F', 43) */
++#define RS_FLASH_HARD_GET_13	0x460a		/* _IO('F', 10) */
++#define RS_FLASH_SOFT_GET_0F	0x4624		/* _IO('F', 36) */
++#define RS_FLASH_SOFT_GET_17	0x462f		/* _IO('F', 47) */
++#define RS_FLASH_CALDATA_ID	0x4631		/* _IO('F', 49) */
++#define RS_FLASH_CALDATA_VALID	0x4639		/* _IO('F', 57) */
++#define RS_FLASH_LOCK_INFO	0x4638		/* _IO('F', 56) */
+ 
+ #define RS_FLASH_INFO_SIZE	20
+ #define RS_FLASH_INFO32_SIZE	32
++#define RS_FLASH_SOFT_MAGIC	0x74666f53	/* "Soft" little-endian */
++
++/* Log cmd + issuer process for every flash ioctl (0 = silent).  Used to
++ * identify the official userspace consumer of a command; off by default. */
++static bool debug_ioctl;
++module_param(debug_ioctl, bool, 0644);
++MODULE_PARM_DESC(debug_ioctl, "log every /dev/flash ioctl with the issuing task");
+ 
+ static int rs_zero_to_user(unsigned long arg, size_t len)
+ {
+@@ -95,8 +109,43 @@
+ 	return copy_from_user(b, (void __user *)arg, len) ? -EFAULT : 0;
+ }
+ 
++/*
++ * RouterOS soft-config value lookup (flash.ko 0x4623/0x4624/0x462e/0x462f).
++ *
++ * The soft-config area starts with the "Soft" magic, followed by entries
++ * {u32 header: id in bits 0..15, byte length in bits 16..31} and the
++ * payload words.  flash.ko advances by 1 + len/4 dwords per entry.
++ *
++ * roscompat exposes the RouterBOOT license block at offset 0 (keyman
++ * READ_CFG); it carries no Soft magic, so every lookup answers 0 exactly
++ * like an unprovisioned soft config on an official device.
++ */
++static u32 rs_flash_soft_get(u16 id)
++{
++	const u32 *p = (const u32 *)rs_flash_buf;
++	unsigned int i;
++
++	if (!rs_flash_buf || p[0] != RS_FLASH_SOFT_MAGIC)
++		return 0;
++	for (i = 2; i < RS_FLASH_BUF_SIZE / sizeof(u32);
++	     i += 1 + (p[i] >> 18)) {
++		u32 hdr = p[i];
++		u16 entry = hdr & 0xffff;
++
++		if (entry == 0)
++			break;
++		if (entry == id)
++			return (i + 1 < RS_FLASH_BUF_SIZE / sizeof(u32)) ?
++				p[i + 1] : 0;
++	}
++	return 0;
++}
++
+ static long rs_flash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
++	if (debug_ioctl)
++		pr_info("roscompat: flash ioctl %#x comm=%s pid=%d\n",
++			cmd, current->comm, task_pid_nr(current));
+ 	switch (cmd) {
+ 	case RS_FLASH_GET_CFG_SIZE:
+ 		return min_t(unsigned int, cfg_size, RS_FLASH_BUF_SIZE);
+@@ -120,6 +169,29 @@
+ 		return 0;
+ 	case RS_FLASH_CTL_2B:
+ 		return 0;
++	/* RouterOS soft/hard config getters (flash.ko switch).  No hard
++	 * config exists on this board, so 0x460a (hard id 0x13) answers 0
++	 * and 0x4638 (hard id 0x24 lock info) reports -ENOENT, exactly like
++	 * an official unit whose hard-config area lacks those records. */
++	case RS_FLASH_HARD_GET_13:
++		return 0;
++	case RS_FLASH_SOFT_GET_0F:
++		return (int)rs_flash_soft_get(0x0f);
++	case RS_FLASH_SOFT_GET_17:
++		return (int)rs_flash_soft_get(0x17);
++	/* flash.ko 0x4631 returns the current caldata id only when the hard
++	 * config carries radio calibration data (cr_radio_data_ptr with the
++	 * "DRE" magic); without it the official handler also answers 0.
++	 * XG-040G-MD has no radio, and the Board #83 dmesg shows the
++	 * traffic-generator path issuing this four times per operation. */
++	case RS_FLASH_CALDATA_ID:
++		return 0;
++	/* flash.ko 0x4639: probe_er_radio_data(id, id) != 0.  No radio data
++	 * on this board, so the official answer is "invalid" (0). */
++	case RS_FLASH_CALDATA_VALID:
++		return 0;
++	case RS_FLASH_LOCK_INFO:
++		return -ENOENT;
+ 	case RS_FLASH_READ_INFO: {
+ #ifdef RS_HAVE_BOARD_SEED
+ 		if (copy_to_user((void __user *)arg, rs_seed_hwinfo,
