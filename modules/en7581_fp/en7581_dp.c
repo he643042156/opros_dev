@@ -411,28 +411,111 @@ static netdev_tx_t en7581_dp_master_start_xmit(struct sk_buff *skb,
 
 /* ------------------------------------------------------- GDM l2mtu/MAC */
 
+/*
+ * Per-GDM L2-MTU capability (XG040G-L2MTU-GDM-OP).
+ *
+ * The hardware frame-length fields are wider than what RouterOS exposes:
+ *
+ *   GDM1 (eth0, 10G switch conduit)
+ *     REG_GDM_LEN_CFG(1) long-frame field GENMASK(29,16): 16383 bytes
+ *     including FCS.  The port also traverses the GSW CPU port, whose
+ *     MT7530 GMACCR jumbo field is MAX_RX_JUMBO[5:2] in 1 KiB units (15 KiB
+ *     max) and whose backend set_l2mtu() is capped at 9198 by the frozen
+ *     switch contract.
+ *
+ *   GDM4 (eth1, 2.5G direct path via EN8811H)
+ *     Same 14-bit GDM_LEN_CFG field; its RX buffers come from the QDMA0
+ *     skb_bin class, whose size class tops out at AIROHA_MAX_RX_SIZE
+ *     (16128).  The EN8811H 2500BASE-X link carries 9K frames.
+ *
+ *   GDM2 (eth5, PON GDM data path, WP8-lite in this port)
+ *     The PON WAN frame limit is REG_WAN_MTU0, GENMASK(13,0) = 16383 bytes
+ *     (VLAN_ETH_HLEN + mtu in the PONWRT airoha_eth driver), and the same
+ *     driver caps its GDM netdevs at AIROHA_MAX_MTU 9220.  This backend's
+ *     PON netdev is name-only (no QDMA1 ring), so the op stores the value
+ *     and programs the GDM2 MAC length; the XPON WAN_MTU0 register is
+ *     owned by the PON link integration, not by this data plane.
+ *
+ * RouterOS itself caps every Ethernet L2 MTU at 9198 on this board
+ * (board evidence: /interface ethernet print detail shows max-l2mtu=9198,
+ * and the frozen switch backend registers max_l2mtu = l2mtu_limit = 9198).
+ * GDM1/GDM4 therefore implement the 9198 ceiling; the per-GDM hardware
+ * facts above are recorded to keep the constraint honest.
+ *
+ * GDM2 is deliberately kept at EN7581_DEFAULT_L2MTU (1600): Boot #90
+ * proved that advertising 9198 on the WP8-lite eth5 netdev makes the XPON
+ * provider's eth5 ndo_open request a 9280-byte skb_bin class while the PON
+ * module is loading; skb_bin then closes/reopens switch0/eth0/eth1 inside
+ * that PON context and the guest wedges (watchdog reset at ~57.8 s after
+ * "open eth1").  The 14-bit WAN_MTU0 capability is real but cannot be
+ * exposed safely through a name-only PON backend; it belongs to the future
+ * XPON data-path integration, which must own the resize ordering.
+ */
+static u32 en7581_gdm_l2mtu_max(u32 gdm_id)
+{
+	switch (gdm_id) {
+	case EN7581_GDM1_IDX:
+		return EN7581_L2MTU_MAX;	/* GSW/GMACCR + RouterOS cap */
+	case EN7581_GDM4_IDX:
+		return EN7581_L2MTU_MAX;	/* 14-bit LEN_CFG + RouterOS cap */
+	case EN7581_GDM2_IDX:
+		return EN7581_DEFAULT_L2MTU;	/* WP8-lite PON: no jumbo */
+	default:
+		return EN7581_DEFAULT_L2MTU;
+	}
+}
+
+/*
+ * en7581_gdm_set_l2mtu - device-side SIOCSIFL2MTU op for one GDM netdev.
+ *
+ * Official model: validate 68 <= new <= capability, program the MAC
+ * max-frame register (GDM_LEN_CFG long length = l2mtu + FCS), then store
+ * dev->l2mtu.  The kernel's dev_ifsioc path fires NETDEV_CHANGEL2MTU
+ * (IFF_UP) after we return 0, so the driver never emits the notifier
+ * itself.
+ *
+ * The op deliberately does not touch the skb_bin RX class or dev->mtu:
+ *   - dev->max_mtu stays at the capability ceiling.  RouterOS reads it as
+ *     "max-l2mtu" and uses it for its mtu<=l2mtu rule, so it must not
+ *     shrink when the user lowers the current l2mtu (official switch.ko
+ *     port op only updates dev->l2mtu);
+ *   - the RX buffer class grows when the netdev is opened (ndo_open
+ *     requests dev->l2mtu + headroom) or when packet_hook itself raises
+ *     the class (traffic_gen's SET_PORT growth, which close/open-bounces
+ *     the registered devices).  Growing it from this callback would (a)
+ *     diverge from the official op and (b) pre-inflate the boot class so
+ *     the C3 traffic_gen GROW/BOUNCE evidence could no longer appear.
+ */
+int en7581_gdm_set_l2mtu(struct net_device *dev, struct en7581_fp *fp,
+			 u32 gdm_id, int new_l2mtu)
+{
+	u32 max_l2mtu;
+
+	if (!dev)
+		return -EINVAL;
+
+	max_l2mtu = en7581_gdm_l2mtu_max(gdm_id);
+	if (new_l2mtu < 68 || (u32)new_l2mtu > max_l2mtu)
+		return -EINVAL;
+
+	/* Same-value sets are accepted without hardware churn; the official
+	 * master op returns 0 here as well. */
+	if ((u32)new_l2mtu == READ_ONCE(dev->l2mtu))
+		return 0;
+
+	if (fp)
+		en7581_dp_program_gdm(fp, gdm_id, (u32)new_l2mtu);
+
+	WRITE_ONCE(dev->l2mtu, (unsigned int)new_l2mtu);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(en7581_gdm_set_l2mtu);
+
 static int en7581_dp_gdm_change_l2mtu(struct net_device *dev, int new_l2mtu)
 {
 	struct en7581_gdm_priv *priv = netdev_priv(dev);
-	struct en7581_fp *fp = priv->fp;
 
-	if (new_l2mtu < 68 || new_l2mtu > EN7581_L2MTU_MAX)
-		return -EINVAL;
-
-	if (fp) {
-		en7581_dp_program_gdm(fp, priv->gdm_id, (u32)new_l2mtu);
-		/* Grow the skb_bin class for jumbo frames.  Existing RX slots
-		 * keep their size (WP2 open question 2); this only affects
-		 * buffers allocated after the change.
-		 */
-		skb_bin_request(dev->name, new_l2mtu + EN7581_SKB_BIN_HEADROOM);
-	}
-
-	WRITE_ONCE(dev->l2mtu, (unsigned int)new_l2mtu);
-	dev->max_mtu = (unsigned int)new_l2mtu;
-	if (dev->mtu > (unsigned int)new_l2mtu)
-		dev->mtu = (unsigned int)new_l2mtu;
-	return 0;
+	return en7581_gdm_set_l2mtu(dev, priv->fp, priv->gdm_id, new_l2mtu);
 }
 
 static int en7581_dp_gdm_set_mac_address(struct net_device *dev, void *p)
@@ -888,10 +971,20 @@ static int en7581_dp_create_gdm(struct en7581_fp *fp, u32 gdm_id,
 	dev->ethtool_ops = gdm_id == EN7581_GDM4_IDX ?
 			   &en7581_dp_eth1_ethtool_ops :
 			   &en7581_dp_eth0_ethtool_ops;
-	dev->l2mtu = fp->master && fp->master->l2mtu >= 68 ?
-		     fp->master->l2mtu : EN7581_DEFAULT_L2MTU;
-	/* Keep the stack MTU within the L2 limit this device programs. */
-	dev->max_mtu = dev->l2mtu;
+	/*
+	 * Current l2mtu starts at the RouterOS Ethernet default (1600), like
+	 * the switch-port netdevs, while max_mtu publishes the real GDM
+	 * capability.  RouterOS reads the netdev max_mtu as "max-l2mtu" and
+	 * enforces mtu <= l2mtu in userspace, so a 1600 max_mtu ceiling makes
+	 * every jumbo mtu set fail before the kernel is reached (Boot #88
+	 * gate G evidence).  Keeping the current value at 1600 also leaves
+	 * the boot skb_bin class small, so the C3 traffic_gen GROW/BOUNCE
+	 * sequence remains observable; the first 894d set raises both the
+	 * MAC limit and dev->l2mtu.
+	 */
+	dev->l2mtu = EN7581_DEFAULT_L2MTU;
+	/* Keep the stack MTU within the L2 limit this device can program. */
+	dev->max_mtu = en7581_gdm_l2mtu_max(gdm_id);
 	dev->watchdog_timeo = EN7581_WATCHDOG_TIMEO;
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	dev->addr_len = ETH_ALEN;
@@ -922,19 +1015,36 @@ static int en7581_dp_create_gdm(struct en7581_fp *fp, u32 gdm_id,
 		strscpy(dev->name, name, IFNAMSIZ);
 	}
 
+	/* 6.18 #155: the SIOCSIFL2MTU dispatch reaches devices through the
+	 * kernel registry, not the (inert) net_device_ops slot.  Register
+	 * while the netdev is not yet visible, so no ioctl can race the
+	 * name; remove it before unregister_netdevice() in cleanup.
+	 */
+	ret = netdev_l2mtu_handler_register(&priv->l2mtu_handler, dev,
+					    en7581_dp_gdm_change_l2mtu);
+	if (ret) {
+		dev_err(fp->dev, "l2mtu handler register(%s) failed: %d\n",
+			dev->name, ret);
+		goto err_free;
+	}
+
 	ret = register_netdevice(dev);
 	if (ret) {
 		dev_err(fp->dev, "register_netdevice(%s) failed: %d\n",
 			dev->name, ret);
-		if (priv->port_np)
-			of_node_put(priv->port_np);
-		priv->port_np = NULL;
-		free_netdev(dev);
-		return ret;
+		netdev_l2mtu_handler_unregister(&priv->l2mtu_handler);
+		goto err_free;
 	}
 
 	fp->eth_gdm[gdm_id - 1] = dev;
 	return 0;
+
+err_free:
+	if (priv->port_np)
+		of_node_put(priv->port_np);
+	priv->port_np = NULL;
+	free_netdev(dev);
+	return ret;
 }
 
 /* --------------------------------------------------- Phase B: eth5 (GDM2) */
@@ -994,20 +1104,10 @@ static int en7581_dp_pon_change_l2mtu(struct net_device *dev, int new_l2mtu)
 {
 	struct en7581_gdm_priv *priv = netdev_priv(dev);
 
-	if (new_l2mtu < 68 || new_l2mtu > EN7581_L2MTU_MAX)
-		return -EINVAL;
-
-	if (priv->fp) {
-		en7581_dp_program_gdm(priv->fp, EN7581_GDM2_IDX,
-				      (u32)new_l2mtu);
-		skb_bin_request(dev->name, new_l2mtu + EN7581_SKB_BIN_HEADROOM);
-	}
-
-	WRITE_ONCE(dev->l2mtu, (unsigned int)new_l2mtu);
-	dev->max_mtu = (unsigned int)new_l2mtu;
-	if (dev->mtu > (unsigned int)new_l2mtu)
-		dev->mtu = (unsigned int)new_l2mtu;
-	return 0;
+	/* GDM2/PON uses the same op body; its capability and the WAN_MTU0
+	 * caveat are documented in en7581_gdm_l2mtu_max(). */
+	return en7581_gdm_set_l2mtu(dev, priv->fp, EN7581_GDM2_IDX,
+				    new_l2mtu);
 }
 
 /*
@@ -1112,9 +1212,10 @@ int en7581_dp_create_pon(struct en7581_fp *fp)
 
 	dev->netdev_ops = &en7581_dp_pon_netdev_ops;
 	dev->ethtool_ops = &en7581_dp_pon_ethtool_ops;
-	dev->l2mtu = fp->master && fp->master->l2mtu >= 68 ?
-		     fp->master->l2mtu : EN7581_DEFAULT_L2MTU;
-	dev->max_mtu = dev->l2mtu;
+	/* PON GDM2: current l2mtu at the Ethernet default, max_mtu at the
+	 * GDM2 capability (see en7581_gdm_l2mtu_max()). */
+	dev->l2mtu = EN7581_DEFAULT_L2MTU;
+	dev->max_mtu = en7581_gdm_l2mtu_max(EN7581_GDM2_IDX);
 	/* RX/TX data accounting uses dev_sw_netstats_*(). */
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	dev->addr_len = ETH_ALEN;
@@ -1141,10 +1242,21 @@ int en7581_dp_create_pon(struct en7581_fp *fp)
 	 */
 	netif_carrier_off(dev);
 
+	ret = netdev_l2mtu_handler_register(&priv->l2mtu_handler, dev,
+					    en7581_dp_pon_change_l2mtu);
+	if (ret) {
+		dev_err(fp->dev, "l2mtu handler register(%s) failed: %d\n",
+			EN7581_PON_GDM_NAME, ret);
+		dev->dev.of_node = NULL;
+		free_netdev(dev);
+		return ret;
+	}
+
 	ret = register_netdevice(dev);
 	if (ret) {
 		dev_err(fp->dev, "register_netdevice(%s) failed: %d\n",
 			EN7581_PON_GDM_NAME, ret);
+		netdev_l2mtu_handler_unregister(&priv->l2mtu_handler);
 		dev->dev.of_node = NULL;
 		free_netdev(dev);
 		return ret;
@@ -1329,12 +1441,14 @@ static void en7581_dp_cleanup_locked(struct en7581_fp *fp)
 	 */
 	if (fp->pon_dev) {
 		struct net_device *pon = fp->pon_dev;
+		struct en7581_gdm_priv *ppriv = netdev_priv(pon);
 
 		/* Withdraw the provider before the netdev disappears. */
 		smp_store_release(&fp->pon.ready, false);
 		fp->pon_dev = NULL;
 		if (netif_running(pon))
 			dev_close(pon);
+		netdev_l2mtu_handler_unregister(&ppriv->l2mtu_handler);
 		pon->dev.of_node = NULL;
 		unregister_netdevice(pon);
 	}
@@ -1359,6 +1473,7 @@ static void en7581_dp_cleanup_locked(struct en7581_fp *fp)
 			dev_close(eth1);
 		en7581_phy_gdm4_destroy(fp);
 
+		netdev_l2mtu_handler_unregister(&priv->l2mtu_handler);
 		eth1->dev.of_node = NULL;
 		unregister_netdevice(eth1);
 		/*
@@ -1389,6 +1504,7 @@ static void en7581_dp_cleanup_locked(struct en7581_fp *fp)
 		if (netif_running(eth0))
 			dev_close(eth0);
 
+		netdev_l2mtu_handler_unregister(&priv->l2mtu_handler);
 		eth0->dev.of_node = NULL;
 		unregister_netdevice(eth0);
 		en7581_dp_purge_dev(eth0);

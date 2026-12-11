@@ -21,6 +21,7 @@
 
 #include <linux/device.h>
 #include <linux/netdevice.h>
+#include <linux/netdev_l2mtu.h>
 #include <linux/phylink.h>
 #include <linux/types.h>
 
@@ -74,6 +75,11 @@ struct en7581_gdm_priv {
 	struct phylink_config	phylink_config;
 	bool			phylink_connected;
 	bool			phylink_started;
+	/* 6.18 kernel #155 l2mtu handler registry (kernel 0017).  The
+	 * SIOCSIFL2MTU path calls this callback instead of the inert
+	 * net_device_ops slot; registered before register_netdevice() and
+	 * removed before unregister_netdevice(). */
+	struct netdev_l2mtu_handler l2mtu_handler;
 };
 
 /* ------------------------------------------------------------ en7581_dp.c */
@@ -82,6 +88,42 @@ struct en7581_gdm_priv {
 void en7581_dp_program_gdm(struct en7581_fp *fp, u32 gdm, u32 l2mtu);
 /* Program the shared FE LAN MAC high word and the min/max low range. */
 void en7581_dp_program_lan_macs(struct en7581_fp *fp);
+
+/*
+ * Device-side L2-MTU op (XG040G-L2MTU-GDM-OP).
+ *
+ * Official 5.6.3 semantics, recovered from the official binaries:
+ *   - dev_ifsioc SIOCSIFL2MTU forwards the ifr u32 to the device callback,
+ *     then fires NETDEV_CHANGEL2MTU when the device is IFF_UP (official
+ *     net_device_ops+0x80; the 6.18 #155 kernel keeps the same observable
+ *     behaviour through its netdev_l2mtu_handler registry);
+ *   - official switch.ko's port op (0x1007d0) validates 68 <= new <=
+ *     min(mac->l2mtu_limit - type->overhead, type->max_l2mtu), while its
+ *     master op (0x104b40) validates 68 <= new <= mac->l2mtu_limit and
+ *     bounces ports only on growth while the master is up;
+ *   - GPL 5.6.3 drivers (r8169/e1000e/bridge2) expose the hardware max
+ *     frame size through dev->l2mtu and program their MAC max-frame
+ *     register from it.
+ *
+ * Capability derivation for this board (see en7581_dp.c for the per-GDM
+ * table): the GDM_LEN_CFG long-frame field is 14 bits (16383 bytes incl.
+ * FCS) and the PON WAN_MTU0 field is also 14 bits, while the QDMA RX class
+ * tops out at AIROHA_MAX_RX_SIZE 16128 and the PONWRT airoha_eth driver
+ * caps its GDM netdevs at 9220.  RouterOS itself caps Ethernet L2 MTU at
+ * EN7581_L2MTU_MAX (9198, the board's observed max-l2mtu) and the frozen
+ * switch backend registers the same max_l2mtu/l2mtu_limit, so GDM1/GDM4
+ * expose 9198.  GDM2 stays at the 1600 WP8-lite default: advertising 9198
+ * there made the PON provider's boot-time open resize skb_bin and wedge the
+ * guest (Boot #90), so the PON jumbo capability is deferred to the XPON
+ * data-path integration.
+ *
+ * en7581_gdm_set_l2mtu() is the single implementation shared by the GDM
+ * ndo callbacks and by the QEMU harness module (exported only so the
+ * harness can drive the real bound/program/store path; the board build
+ * simply carries the export).
+ */
+int en7581_gdm_set_l2mtu(struct net_device *dev, struct en7581_fp *fp,
+			 u32 gdm_id, int new_l2mtu);
 
 /* ----------------------------------------------------------- en7581_phy.c */
 
