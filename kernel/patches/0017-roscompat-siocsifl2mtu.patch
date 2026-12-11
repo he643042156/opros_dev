@@ -1,0 +1,157 @@
+diff -ruN patch_old/include/linux/netdev_l2mtu.h patch_new/include/linux/netdev_l2mtu.h
+--- patch_old/include/linux/netdev_l2mtu.h	1970-01-01 08:00:00.000000000 +0800
++++ patch_new/include/linux/netdev_l2mtu.h	2026-12-11 17:40:35.818455180 +0800
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * RouterOS L2MTU compat handler registry.
++ *
++ * RouterOS net issues SIOCSIFL2MTU (0x894d) from two sites
++ * (FUN_00041dd0 iface init and FUN_000410f0 set-mtu/l2mtu).  Official 5.6.3
++ * dev_ifsioc forwards the command to net_device_ops->ndo_change_l2mtu and
++ * fires NETDEV_CHANGEL2MTU when the device is IFF_UP.  Adding a member to
++ * struct net_device_ops would shift the layout for out-of-tree modules, so
++ * this compat layer keeps a per-device callback registry instead.  Observable
++ * ioctl/notifier behaviour is identical: -EOPNOTSUPP when no handler.
++ */
++#ifndef _LINUX_NETDEV_L2MTU_H
++#define _LINUX_NETDEV_L2MTU_H
++
++#include <linux/list.h>
++#include <linux/types.h>
++
++struct net_device;
++
++struct netdev_l2mtu_handler {
++	struct net_device *dev;
++	int (*cb)(struct net_device *dev, int new_l2mtu);
++	struct list_head list;
++};
++
++/* Private netdevice notifier command (official 5.6.3 used enum value 0x23;
++ * 6.18 already assigns that value, so a private value is used). */
++#define NETDEV_CHANGEL2MTU	0x10023UL
++
++int netdev_l2mtu_handler_register(struct netdev_l2mtu_handler *h,
++				  struct net_device *dev,
++				  int (*cb)(struct net_device *, int));
++void netdev_l2mtu_handler_unregister(struct netdev_l2mtu_handler *h);
++int netdev_change_l2mtu(struct net_device *dev, int new_l2mtu);
++
++#endif /* _LINUX_NETDEV_L2MTU_H */
+diff -ruN patch_old/include/uapi/linux/sockios.h patch_new/include/uapi/linux/sockios.h
+--- patch_old/include/uapi/linux/sockios.h	2026-12-11 17:40:35.818455180 +0800
++++ patch_new/include/uapi/linux/sockios.h	2026-12-11 17:40:35.818455180 +0800
+@@ -110,6 +110,8 @@
+ #define SIOCOUTQNSD	0x894B		/* output queue size (not sent only) */
+ #define SIOCGSKNS	0x894C		/* get socket network namespace */
+ 
++#define SIOCSIFL2MTU	0x894D		/* set net_device l2mtu (RouterOS) */
++
+ /* ARP cache control calls. */
+ 		    /*  0x8950 - 0x8952  * obsolete calls, don't re-use */
+ #define SIOCDARP	0x8953		/* delete ARP table entry	*/
+diff -ruN patch_old/net/core/dev_ioctl.c patch_new/net/core/dev_ioctl.c
+--- patch_old/net/core/dev_ioctl.c	2026-12-11 17:40:35.819455201 +0800
++++ patch_new/net/core/dev_ioctl.c	2026-12-11 17:40:35.819455201 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/kmod.h>
+ #include <linux/netdevice.h>
++#include <linux/netdev_l2mtu.h>
+ #include <linux/inetdevice.h>
+ #include <linux/etherdevice.h>
+ #include <linux/rtnetlink.h>
+@@ -15,6 +16,55 @@
+ 
+ #include "dev.h"
+ 
++/* ---- RouterOS L2MTU compat handler registry ---- */
++static LIST_HEAD(netdev_l2mtu_handler_list);
++static DEFINE_SPINLOCK(netdev_l2mtu_handler_lock);
++
++int netdev_l2mtu_handler_register(struct netdev_l2mtu_handler *h,
++				  struct net_device *dev,
++				  int (*cb)(struct net_device *, int))
++{
++	if (!h || !dev || !cb)
++		return -EINVAL;
++	h->dev = dev;
++	h->cb = cb;
++	spin_lock_bh(&netdev_l2mtu_handler_lock);
++	list_add_tail(&h->list, &netdev_l2mtu_handler_list);
++	spin_unlock_bh(&netdev_l2mtu_handler_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(netdev_l2mtu_handler_register);
++
++void netdev_l2mtu_handler_unregister(struct netdev_l2mtu_handler *h)
++{
++	if (!h)
++		return;
++	spin_lock_bh(&netdev_l2mtu_handler_lock);
++	list_del_init(&h->list);
++	spin_unlock_bh(&netdev_l2mtu_handler_lock);
++}
++EXPORT_SYMBOL_GPL(netdev_l2mtu_handler_unregister);
++
++int netdev_change_l2mtu(struct net_device *dev, int new_l2mtu)
++{
++	struct netdev_l2mtu_handler *h;
++	int (*cb)(struct net_device *, int) = NULL;
++
++	spin_lock_bh(&netdev_l2mtu_handler_lock);
++	list_for_each_entry(h, &netdev_l2mtu_handler_list, list) {
++		if (h->dev == dev) {
++			cb = h->cb;
++			break;
++		}
++	}
++	spin_unlock_bh(&netdev_l2mtu_handler_lock);
++
++	if (!cb)
++		return -EOPNOTSUPP;
++	return cb(dev, new_l2mtu);
++}
++EXPORT_SYMBOL_GPL(netdev_change_l2mtu);
++
+ /*
+  *	Map an interface index to its name (SIOCGIFNAME)
+  */
+@@ -588,6 +638,17 @@
+ 	case SIOCSIFMTU:	/* Set the MTU of a device */
+ 		return dev_set_mtu(dev, ifr->ifr_mtu);
+ 
++
++	case SIOCSIFL2MTU:	/* RouterOS: set net_device L2 MTU */
++		if (!netif_device_present(dev))
++			return -ENODEV;
++		err = netdev_change_l2mtu(dev, ifr->ifr_mtu);
++		if (err)
++			return err;
++		if (dev->flags & IFF_UP)
++			call_netdevice_notifiers(NETDEV_CHANGEL2MTU, dev);
++		return 0;
++
+ 	case SIOCSIFHWADDR:
+ 		if (dev->addr_len > sizeof(ifr->ifr_hwaddr))
+ 			return -EINVAL;
+@@ -819,6 +880,7 @@
+ 	case SIOCSIFFLAGS:
+ 	case SIOCSIFMETRIC:
+ 	case SIOCSIFMTU:
++	case SIOCSIFL2MTU:
+ 	case SIOCSIFHWADDR:
+ 	case SIOCSIFSLAVE:
+ 	case SIOCADDMULTI:
+diff -ruN patch_old/net/socket.c patch_new/net/socket.c
+--- patch_old/net/socket.c	2026-12-11 17:40:35.820455222 +0800
++++ patch_new/net/socket.c	2026-12-11 17:40:35.820455222 +0800
+@@ -3507,6 +3507,7 @@
+ 	case SIOCSIFMETRIC:
+ 	case SIOCGIFMTU:
+ 	case SIOCSIFMTU:
++	case SIOCSIFL2MTU:
+ 	case SIOCGIFMEM:
+ 	case SIOCSIFMEM:
+ 	case SIOCGIFHWADDR:
