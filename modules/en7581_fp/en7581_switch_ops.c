@@ -8,17 +8,20 @@
  * skeleton (id 51, minimal ops); every slot below is either implemented in
  * en7581_gsw.c or deliberately left NULL per the design.
  *
- * Slots filled by the backend_slots_vlan_20261211 wave (official
- * Peridot parity: marvell_amethyst.ko type 35 fills the same four):
+ * Slots filled by the backend_slots_vlan_20261211 wave.  S-14
+ * re-anchored set_bridge/flush_vlan on the same-chip-family MT7621
+ * reference (mediatek_switch.ko, mmips 7.26beta7):
  *   +0x068 set_mac_address   switch-wide MAC state (no GSW MAC register)
- *   +0x098 set_bridge        0x89fe sub 2 bridge word; bit16 detach resets
- *                            the port VLAN context
- *   +0x0d0 flush_vlan        0x89fe sub 7 VID->MSTI record (VTU has no SID)
+ *   +0x098 set_bridge        0x89fe sub 2 MT753x bridge word; bit18
+ *                            vlan-filtering -> PCR CHECK/PVC/VTU
+ *   +0x0d0 flush_vlan        0x89fe sub 7 VID -> VTU FID (MSTI) binding
  *   +0x190 self_test         ethtool register poke / bounded chip dump
  *
  * Deliberate NULL slots (design section 7.2 and official parity):
- *   set_isolation, ioctl, reserved_1a0, reserved_1a8.  Official Peridot
- *   also leaves set_isolation and ioctl NULL, so both stay NULL here.
+ *   set_isolation, ioctl, reserved_1a0, reserved_1a8.  The S-14 MT7621
+ *   reference (mediatek_switch.ko) also leaves all four NULL; the core
+ *   schedules +0x1a0/+0x1a8 from NETLINK-31 but a NULL backend is a
+ *   silent no-op, exactly as on the reference device.
  *   bond_flush/bond_add/bond_set_state are filled by C19 (below).
  *
  * Filled after the design baseline (each slot keeps its frozen offset):

@@ -35,21 +35,38 @@
 #define _EN7581_SLOTS_LOGIC_H
 
 /* ----------------------------------------------------- set_bridge bits */
-/* Positions consumed by the official Peridot implementation. */
-#define EN7581_BRIDGE_BIT_BRIDGED	16	/* 0x00010000 */
-#define EN7581_BRIDGE_BIT_IGMP_SNOOP	19	/* 0x00080000 */
-#define EN7581_BRIDGE_BIT_POLICY_LO	20	/* 0x00100000 */
-#define EN7581_BRIDGE_BIT_POLICY_MID	21	/* 0x00200000 */
-#define EN7581_BRIDGE_BIT_POLICY_HI	22	/* 0x00400000 */
+/*
+ * MediaTek MT753x bridge word (mediatek_switch.ko, RouterOS 7.26beta7
+ * mmips).  nova/bin/bridge2 (mmips) FUN_004199b4 builds the 32-bit word and
+ * sends it through switch_ioctl 0x89fe sub 2; the frozen core stores it in
+ * mac->bridge_id and calls this slot.  Backend-consumed bits, recovered
+ * from mtk_set_bridge (REA 0x11858) and the user-space builder
+ * (REA 0x4199b4 / FUN_004199b4):
+ *
+ *   bit16  bridge attached (user-space sets it unconditionally)
+ *   bit17  bridge flag at +0x28         - not consumed by the backend
+ *   bit18  vlan-filtering (+0x68)       - PCR CHECK mode, PVC EG_TAG
+ *                                         switch, VTU enable entry
+ *   bit19  bridge flag at +0x32         - not consumed by the backend
+ *   bit20  bridge flag at +0x84         - not consumed by the backend
+ *   bit21  L2 policy / ACL update       - official ACL entries 3..5
+ *   bit22  derived from +0xfa/+0xfb     - not consumed by the backend
+ *   bit23  derived flag; the frozen core also uses it as the bond gate
+ *
+ * The earlier Peridot mapping (bit19 IGMP snoop, bits20..22 policy) belongs
+ * to a different switch family and is not the MT753x ABI.
+ */
+#define EN7581_BRIDGE_BIT_ATTACHED	16	/* 0x00010000 */
+#define EN7581_BRIDGE_BIT_VLAN_FILTERING 18	/* 0x00040000 */
+#define EN7581_BRIDGE_BIT_POLICY_ACL	21	/* 0x00200000 */
 #define EN7581_BRIDGE_BIT_BOND_GATE	23	/* 0x00800000 (core-only) */
-#define EN7581_BRIDGE_POLICY_MASK	0x00700000u
 
 struct en7581_bridge_decoded {
-	bool	bridged;
-	bool	igmp_snoop;
-	bool	policy_update;
+	bool	attached;
+	bool	vlan_filtering;
+	bool	policy_acl;
 	bool	bond_gated;
-	unsigned char policy_bits;	/* bits 20..22, diagnostics only */
+	unsigned char reserved_bits;	/* bits 17/19/20/22, diagnostics */
 };
 
 static inline struct en7581_bridge_decoded
@@ -57,18 +74,24 @@ en7581_bridge_decode(unsigned int bridge_id)
 {
 	struct en7581_bridge_decoded d;
 
-	d.bridged = !!(bridge_id & (1u << EN7581_BRIDGE_BIT_BRIDGED));
-	d.igmp_snoop = !!(bridge_id & (1u << EN7581_BRIDGE_BIT_IGMP_SNOOP));
-	d.policy_update = !!(bridge_id & EN7581_BRIDGE_POLICY_MASK);
+	d.attached = !!(bridge_id & (1u << EN7581_BRIDGE_BIT_ATTACHED));
+	d.vlan_filtering = !!(bridge_id &
+			      (1u << EN7581_BRIDGE_BIT_VLAN_FILTERING));
+	d.policy_acl = !!(bridge_id & (1u << EN7581_BRIDGE_BIT_POLICY_ACL));
 	d.bond_gated = !!(bridge_id & (1u << EN7581_BRIDGE_BIT_BOND_GATE));
-	d.policy_bits = (unsigned char)((bridge_id >>
-					 EN7581_BRIDGE_BIT_POLICY_LO) & 0x7);
+	d.reserved_bits = (unsigned char)
+		(((bridge_id >> 17) & 1u) |
+		 (((bridge_id >> 19) & 1u) << 1) |
+		 (((bridge_id >> 20) & 1u) << 2) |
+		 (((bridge_id >> 22) & 1u) << 3));
 	return d;
 }
 
 /*
  * VLAN-unaware PVC restore value (mt7530_port_set_vlan_unaware()):
  * VLAN_ATTR = TRANSPARENT (3), EG_TAG = CONSISTENT (1), ACC_FRM = ALL (0).
+ * Used when the bridge word reports a detached bridge (word 0), restoring
+ * the pre-bridge port defaults.
  */
 #define EN7581_PVC_VLAN_UNAWARE		((3u << 6) | (1u << 8))
 
@@ -77,13 +100,63 @@ static inline unsigned int en7581_pvc_vlan_unaware(void)
 	return EN7581_PVC_VLAN_UNAWARE;
 }
 
-/* ------------------------------------------------------- flush_vlan arg */
-/* Marvell VTU SID field is 6 bits; 0x89fe sub 7 carries it in bits 24..31. */
-#define EN7581_MSTI_MAX			0x3fu
-
-static inline unsigned char en7581_msti_from_bond(unsigned int bond)
+/*
+ * PCR.PORT_VLAN mode selected by the MT753x bridge word bit18
+ * (mtk_set_bridge REA 0x11858): 2 = CHECK mode, 0 = Port Matrix mode.
+ */
+static inline unsigned int en7581_port_vlan_mode(bool vlan_filtering)
 {
-	return (unsigned char)(bond & EN7581_MSTI_MAX);
+	return vlan_filtering ? 2u : 0u;
+}
+
+/*
+ * PVC value for a VLAN-aware user port: VLAN_ATTR = USER (0),
+ * EG_TAG = disabled (0, the VTU VAWD2 egress tag decides), ACC_FRM = all.
+ */
+static inline unsigned int en7581_pvc_vlan_aware(void)
+{
+	return 0u;
+}
+
+/* ------------------------------------------------------- flush_vlan arg */
+/*
+ * MT753x binds a VID to a filtering database (FID) so that the per-FID STP
+ * state applies to it.  mtk_flush_vlan (REA 0x10a7c) rewrites VAWD1 bits
+ * [3:1] (FID) to the MSTI value and commits the VTU entry; mtk_set_stp
+ * (REA 0x10b40) rejects MSTI > 7.  0x89fe sub 7 carries the MSTI in
+ * bits 24..31.  Our bridged filtering database is FID 1, so MSTI 0 maps
+ * onto it and MSTI 1..7 use their numeric FID; set_stp() uses the same
+ * mapping so the STP state and the VID binding stay coherent.
+ */
+#define EN7581_MSTI_MAX			7u
+#define EN7581_VTU_FID_BRIDGED		1u	/* our bridged FID */
+
+static inline unsigned int en7581_msti_from_bond(unsigned int bond)
+{
+	return bond & EN7581_MSTI_MAX;
+}
+
+/* 0x89fe sub 4/5 flag word (arg >> 24): bit1 = PVID, bit2 = untagged. */
+static inline bool en7581_vlan_flag_pvid(unsigned int flags)
+{
+	return !!(flags & (1u << 1));
+}
+
+static inline bool en7581_vlan_flag_untagged(unsigned int flags)
+{
+	return !!(flags & (1u << 2));
+}
+
+static inline unsigned int en7581_fid_from_msti(unsigned int msti)
+{
+	msti &= EN7581_MSTI_MAX;
+	return msti ? msti : EN7581_VTU_FID_BRIDGED;
+}
+
+static inline unsigned int
+en7581_vtu_vawd1_set_fid(unsigned int vawd1, unsigned int fid)
+{
+	return (vawd1 & ~0x0eu) | ((fid & 0x7u) << 1);
 }
 
 static inline unsigned int en7581_vlan_range_start(unsigned int arg)
@@ -130,7 +203,7 @@ static inline bool en7581_mac_usable(const unsigned char *addr)
  */
 #define EN7581_VTU_IVL_MAC		(1u << 30)
 #define EN7581_VTU_VTAG_EN		(1u << 28)
-#define EN7581_VTU_FID_BRIDGED		1u
+/* EN7581_VTU_FID_BRIDGED is defined with the MSTI helpers above. */
 
 static inline unsigned int
 en7581_vtu_vawd1(unsigned int members, unsigned int fid, bool valid)
@@ -138,6 +211,17 @@ en7581_vtu_vawd1(unsigned int members, unsigned int fid, bool valid)
 	return EN7581_VTU_IVL_MAC | EN7581_VTU_VTAG_EN |
 	       ((members & 0xffu) << 16) | ((fid & 0x7u) << 1) |
 	       (valid ? 1u : 0u);
+}
+
+/*
+* MTK add/del VAWD1 composition (mtk_port_add_vlan REA 0x13714): keep
+* S_TAG1/FID/high bits, replace PORT_MEM, force IVL_MAC|VTAG_EN|VALID.
+*/
+static inline unsigned int
+en7581_vtu_member_vawd1(unsigned int vawd1, unsigned int members)
+{
+	return (vawd1 & 0xff00ffffu) | ((members & 0xffu) << 16) |
+	       EN7581_VTU_IVL_MAC | EN7581_VTU_VTAG_EN | 1u;
 }
 
 /* VAWD2 (0x98): two egress-tag bits per port. */

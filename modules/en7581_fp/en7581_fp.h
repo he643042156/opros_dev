@@ -382,15 +382,14 @@ struct en7581_fp {
 	/*
 	 * [A] Backend-slot state (backend_slots_vlan_20261211 wave).
 	 * sw_mac is the last MAC accepted by type->set_mac_address();
-	 * bridge_flags/igmp_snoop mirror the last type->set_bridge() word;
-	 * vid_stid records flush_vlan() VID->MSTI assignments (the EN7581
-	 * VTU has no SID field, see en7581_gsw_flush_vlan()).  Guarded by
-	 * gsw_lock.
+	 * bridge_flags/vlan_filtering mirror the last type->set_bridge()
+	 * word (MT753x ABI: bit18 = vlan-filtering); vid_stid records the
+	 * flush_vlan() VID->MSTI (FID) binding.  Guarded by gsw_lock.
 	 */
 	u8			sw_mac[6];		/* [A] switch MAC (software state) */
 	u32			bridge_flags;		/* [A] last set_bridge word */
 	u8			vid_stid[4096];		/* [A] VID -> MSTI assignment */
-	bool			igmp_snoop;		/* [A] bridge bit19 */
+	bool			vlan_filtering;		/* [A] bridge bit18 */
 
 	struct device_node	*napi_node;	/* [2] dummy napi netdev */
 };
