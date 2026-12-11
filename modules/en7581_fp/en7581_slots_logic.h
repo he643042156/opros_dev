@@ -234,4 +234,110 @@ en7581_vtu_vawd2_member(unsigned int vawd2, unsigned int port,
 	return (vawd2 & ~(0x3u << shift)) | ((egress & 0x3u) << shift);
 }
 
+
+/* ------------------------------------ arm64 VLAN request cache/replay */
+/*
+ * RouterOS 7.26beta7 arm64 REA (nova/bin/bridge2): FUN_000286f4 (vtable at
+ * 0x54780) emits 0x89fe sub 5-flag VLAN range add/del and FUN_00028640
+ * (vtable slot 0x54b00) emits sub 6 port VLAN options; FUN_00028694 emits
+ * sub 8 and FUN_00028608 sub 1.  FUN_00029078 (set_bridge, 0x89fe sub 2) is
+ * reached only through the HW-object slot invoked from "HW: switchEnable"
+ * (FUN_0002d6b0).  The backend therefore keeps every port_add_vlan request
+ * while vlan-filtering is off and applies them either when a set_bridge
+ * bit18 word arrives or when the arm64 per-port sub 6 call carries
+ * ingress-filtering (frozen core port->opts bit 7).
+ */
+#define EN7581_VLAN_CACHE_MAX		64
+#define EN7581_PORT_OPTS_INGRESS	(1u << 7)
+
+struct en7581_vlan_cache_entry {
+	unsigned short	vid;
+	unsigned short	mask;		/* PORT_MEM bits */
+	unsigned short	egress2;	/* VAWD2: 2 bits/port */
+};
+
+static inline int
+en7581_vlan_cache_find(const struct en7581_vlan_cache_entry *cache,
+		       int count, unsigned short vid)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+		if (cache[i].vid == vid)
+			return i;
+	return -1;
+}
+
+/* Merge one add request.  Returns false only when the cache is full. */
+static inline bool
+en7581_vlan_cache_merge(struct en7581_vlan_cache_entry *cache, int *count,
+			unsigned short vid, unsigned short add_mask,
+			unsigned int egress)
+{
+	struct en7581_vlan_cache_entry *e;
+	unsigned int port;
+	int i;
+
+	if (!vid)
+		return false;
+	i = en7581_vlan_cache_find(cache, *count, vid);
+	if (i >= 0) {
+		e = &cache[i];
+	} else {
+		if (*count >= EN7581_VLAN_CACHE_MAX)
+			return false;
+		e = &cache[(*count)++];
+		e->vid = vid;
+		e->mask = 0;
+		e->egress2 = 0;
+	}
+	e->mask = (e->mask | add_mask) & 0xffu;
+	for (port = 0; port < 8; port++) {
+		if (add_mask & (1u << port))
+			e->egress2 = en7581_vtu_vawd2_member(e->egress2, port,
+							     egress);
+	}
+	return true;
+}
+
+static inline void
+en7581_vlan_cache_remove(struct en7581_vlan_cache_entry *cache, int *count,
+			 unsigned short vid, unsigned short del_mask)
+{
+	struct en7581_vlan_cache_entry *e;
+	unsigned int port;
+	int i;
+
+	if (!vid)
+		return;
+	i = en7581_vlan_cache_find(cache, *count, vid);
+	if (i < 0)
+		return;
+	e = &cache[i];
+	e->mask = (e->mask & ~del_mask) & 0xffu;
+	for (port = 0; port < 8; port++) {
+		if (del_mask & (1u << port))
+			e->egress2 = en7581_vtu_vawd2_member(e->egress2, port,
+							     0);
+	}
+	if (!e->mask) {
+		cache[i] = cache[*count - 1];
+		(*count)--;
+	}
+}
+
+/*
+ * Arm64 trigger predicate: the synchronous per-port sub 6 call reports
+ * ingress-filtering while the bridge is transitioning to vlan-filtering.
+ * Require a programmed PVID and at least one cached VLAN so a stray option
+ * update cannot flip an unprepared port into CHECK mode.
+ */
+static inline bool
+en7581_arm64_filter_enable(unsigned int port_opts, unsigned int pvid,
+			   bool already_filtering, int cache_count)
+{
+	return !already_filtering && (port_opts & EN7581_PORT_OPTS_INGRESS) &&
+	       pvid && cache_count > 0;
+}
+
 #endif /* _EN7581_SLOTS_LOGIC_H */

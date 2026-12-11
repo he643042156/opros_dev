@@ -80,6 +80,30 @@ static bool gsw_chip_is_mt7531;
 
 static struct en7581_gsw_port_state gsw_ports[EN7581_GSW_PORTS];
 
+/*
+ * Arm64 VLAN replay (XG040G-VLAN-ARM64-FIX).
+ *
+ * The arm64 bridge2 0x89fe surface was recovered with REA after seeding the
+ * five functions Ghidra's first pass missed (0x28608/0x28640/0x286f4/
+ * 0x28758/0x2878c).  It drives the same sub 2/3/4/5/6/8/9/10 ABI as the
+ * mmips reference, but the set_bridge emitter (FUN_00029078) is only
+ * reached through the HW-object slot called from "HW: switchEnable"
+ * (FUN_0002d6b0); the per-port VLAN add/del and option calls are
+ * synchronous.  Boot #84 proved that the set_bridge producer never reached
+ * this backend (kprobe 0 hits, no inlining: en7581_ops_set_bridge is a
+ * 20-byte bl wrapper), while sub 4 programmed PPBV1.  Keep membership
+ * requests even while filtering is off and apply them from the synchronous
+ * arm64 sub 6 ingress-filtering transition (port->opts bit 7) or from a
+ * later set_bridge bit18 word.  Default on; module parameter is the
+ * one-line rollback.
+ */
+static bool arm64_vlan_autoreplay = true;
+module_param(arm64_vlan_autoreplay, bool, 0644);
+MODULE_PARM_DESC(arm64_vlan_autoreplay,
+	"replay cached VLAN membership when arm64 per-port filtering options enable vlan-filtering");
+static struct en7581_vlan_cache_entry gsw_vlan_cache[EN7581_VLAN_CACHE_MAX];
+static int gsw_vlan_cache_count;
+
 /* Statistics refresh throttle, vendor STATS_UPDATE_INTERVAL = 90 jiffies. */
 #define EN7581_GSW_STATS_INTERVAL	90
 static unsigned long gsw_stats_stamp;
@@ -1783,6 +1807,14 @@ int en7581_gsw_port_add_vlan(struct switch_mac *mac, struct switch_port *port,
 		return 0;
 	}
 
+	/* Keep the request for the arm64 replay path even when the VTU
+	 * write below is gated off. */
+	if (!en7581_vlan_cache_merge(gsw_vlan_cache, &gsw_vlan_cache_count,
+				     vid, mask & PORT_MEM_MASK, egress))
+		pr_warn_ratelimited(EN7581_FP_NAME
+			": VLAN %u cache full, request not replayed later\n",
+			vid);
+
 	/* mtk_port_add_vlan gates the VTU update on the VLAN-filtering
 	 * capability bit (REA 0x13714: mac+0x2e0a & 4); the PVID write below
 	 * is outside that gate. */
@@ -1866,6 +1898,8 @@ int en7581_gsw_port_del_vlan(struct switch_mac *mac, struct switch_port *port,
 		mask = BIT(port->id & 0x7);
 
 	spin_lock_irqsave(&fp->gsw_lock, lflags);
+	en7581_vlan_cache_remove(gsw_vlan_cache, &gsw_vlan_cache_count, vid,
+				 mask & PORT_MEM_MASK);
 	ret = gsw_vlan_cmd(fp, EN7581_GSW_VTCR_RD_VID, vid);
 	if (ret) {
 		spin_unlock_irqrestore(&fp->gsw_lock, lflags);
@@ -1901,6 +1935,47 @@ int en7581_gsw_port_del_vlan(struct switch_mac *mac, struct switch_port *port,
 	return 0;
 }
 
+/* Caller holds fp->gsw_lock.  Enter the MT753x CHECK-mode filtering state
+ * and replay every VLAN request cached while filtering was off. */
+static void gsw_vlan_filtering_enable_locked(struct en7581_fp *fp)
+{
+	struct en7581_vlan_cache_entry *e;
+	u32 v1;
+	u8 i;
+	int k;
+
+	fp->vlan_filtering = true;
+	for (i = 0; i < EN7581_GSW_NUM_PORTS; i++) {
+		if (!(EN7581_GSW_USER_PMAP & BIT(i)))
+			continue;
+		gsw_ports[i].vlan_filtering = true;
+		gsw_rmw(fp, MT7530_PCR_P(i), PCR_PORT_VLAN_MASK,
+			en7581_port_vlan_mode(true));
+		gsw_rmw(fp, MT7530_PVC_P(i),
+			VLAN_ATTR_MASK | PVC_EG_TAG_MASK | ACC_FRM_MASK,
+			en7581_pvc_vlan_aware());
+	}
+
+	/* Official VTCR write VID 0xfff (mtk_set_bridge bit18). */
+	gsw_wr(fp, MT7530_VAWD1,
+	       en7581_vtu_vawd1(BIT(EN7581_GSW_CPU_PORT),
+				EN7581_VTU_FID_BRIDGED, true));
+	gsw_wr(fp, MT7530_VAWD2, 0);
+	gsw_vlan_cmd(fp, EN7581_GSW_VTCR_WR_VID, 0xfff);
+
+	/* Replay the arm64 synchronous requests that were gated off while
+	 * fp->vlan_filtering was false (mtk_port_add_vlan capability gate). */
+	for (k = 0; k < gsw_vlan_cache_count; k++) {
+		e = &gsw_vlan_cache[k];
+		v1 = en7581_vtu_vawd1(0, EN7581_VTU_FID_BRIDGED, true);
+		v1 = en7581_vtu_member_vawd1(v1, e->mask);
+		gsw_wr(fp, MT7530_VAWD1, v1);
+		gsw_wr(fp, MT7530_VAWD2, e->egress2);
+		gsw_vlan_cmd(fp, EN7581_GSW_VTCR_WR_VID, e->vid);
+	}
+	udelay(50);
+}
+
 int en7581_gsw_port_set_vlan_opts(struct switch_port *port, u32 flags)
 {
 	struct en7581_fp *fp = gsw_fp_for_mac(port->mac);
@@ -1914,6 +1989,21 @@ int en7581_gsw_port_set_vlan_opts(struct switch_port *port, u32 flags)
 	st->frame_types = flags & 0x3;
 
 	spin_lock_irqsave(&fp->gsw_lock, lflags);
+	/*
+	 * Enter CHECK mode before re-applying this port's acceptable-frame
+	 * setting: the replay helper rewrites PVC with the official aware
+	 * value (ACC_ALL=0), and the per-port frame-types write must land
+	 * last or a configured admit-only-* policy would be widened.
+	 */
+	if (arm64_vlan_autoreplay &&
+	    en7581_arm64_filter_enable(port->opts, st->pvid,
+				       fp->vlan_filtering,
+				       gsw_vlan_cache_count)) {
+		gsw_vlan_filtering_enable_locked(fp);
+		pr_info_ratelimited(EN7581_FP_NAME
+			": arm64 replay: filtering enabled from port%u opts=%08x cache=%d\n",
+			port->id & 0x7, port->opts, gsw_vlan_cache_count);
+	}
 	gsw_rmw(fp, MT7530_PVC_P(port->id & 0x7), ACC_FRM_MASK,
 		gsw_acc_frm(st->frame_types));
 	spin_unlock_irqrestore(&fp->gsw_lock, lflags);
@@ -2019,48 +2109,40 @@ int en7581_gsw_set_bridge(struct switch_mac *mac, u32 *bridge)
 
 	spin_lock_irqsave(&fp->gsw_lock, flags);
 	fp->bridge_flags = b;
-	fp->vlan_filtering = d.vlan_filtering;
-
-	for (i = 0; i < EN7581_GSW_NUM_PORTS; i++) {
-		if (!(EN7581_GSW_USER_PMAP & BIT(i)))
-			continue;
-		gsw_ports[i].vlan_filtering = d.vlan_filtering;
-		if (d.vlan_filtering) {
-			gsw_rmw(fp, MT7530_PCR_P(i), PCR_PORT_VLAN_MASK,
-				en7581_port_vlan_mode(true));
-			gsw_rmw(fp, MT7530_PVC_P(i),
-				VLAN_ATTR_MASK | PVC_EG_TAG_MASK |
-				ACC_FRM_MASK,
-				en7581_pvc_vlan_aware());
-		} else if (!d.attached) {
-			/* Bridge word 0 (FUN_004196cc): the port leaves the
-			 * bridge and returns to the standalone unaware
-			 * defaults, including PVID/frame-type reset. */
-			gsw_port_vlan_unaware_locked(fp, i);
-		} else {
-			gsw_rmw(fp, MT7530_PCR_P(i), PCR_PORT_VLAN_MASK,
-				en7581_port_vlan_mode(false));
-			gsw_rmw(fp, MT7530_PVC_P(i),
-				VLAN_ATTR_MASK | PVC_EG_TAG_MASK |
-				ACC_FRM_MASK,
-				VLAN_ATTR(EN7581_GSW_VLAN_TRANSPARENT) |
-				PVC_EG_TAG(EN7581_GSW_VLAN_EG_CONSISTENT) |
-				EN7581_GSW_VLAN_ACC_ALL);
-		}
-	}
 
 	if (d.vlan_filtering) {
 		/*
-		 * Official VTCR write VID 0xfff: VAWD1 carries the FID base
-		 * and the CPU/port mask (0x50000001 low word in the vendor
-		 * build), VAWD2 is zero.
+		 * Official MTK bit18 sequence (PCR CHECK, PVC EG_TAG
+		 * disabled, VTCR VID 0xfff); the helper additionally
+		 * replays membership requests cached while filtering was
+		 * off, covering the arm64 flow whose deferred replay never
+		 * reached this backend (Boot #84: set_bridge kprobe 0).
 		 */
-		gsw_wr(fp, MT7530_VAWD1,
-		       en7581_vtu_vawd1(BIT(EN7581_GSW_CPU_PORT),
-					EN7581_VTU_FID_BRIDGED, true));
-		gsw_wr(fp, MT7530_VAWD2, 0);
-		gsw_vlan_cmd(fp, EN7581_GSW_VTCR_WR_VID, 0xfff);
-		udelay(50);
+		gsw_vlan_filtering_enable_locked(fp);
+	} else {
+		fp->vlan_filtering = false;
+		for (i = 0; i < EN7581_GSW_NUM_PORTS; i++) {
+			if (!(EN7581_GSW_USER_PMAP & BIT(i)))
+				continue;
+			gsw_ports[i].vlan_filtering = false;
+			if (!d.attached) {
+				/* Bridge word 0 (FUN_004196cc): the port
+				 * leaves the bridge and returns to the
+				 * standalone unaware defaults, including
+				 * PVID/frame-type reset. */
+				gsw_port_vlan_unaware_locked(fp, i);
+			} else {
+				gsw_rmw(fp, MT7530_PCR_P(i),
+					PCR_PORT_VLAN_MASK,
+					en7581_port_vlan_mode(false));
+				gsw_rmw(fp, MT7530_PVC_P(i),
+					VLAN_ATTR_MASK | PVC_EG_TAG_MASK |
+					ACC_FRM_MASK,
+					VLAN_ATTR(EN7581_GSW_VLAN_TRANSPARENT) |
+					PVC_EG_TAG(EN7581_GSW_VLAN_EG_CONSISTENT) |
+					EN7581_GSW_VLAN_ACC_ALL);
+			}
+		}
 	}
 	spin_unlock_irqrestore(&fp->gsw_lock, flags);
 

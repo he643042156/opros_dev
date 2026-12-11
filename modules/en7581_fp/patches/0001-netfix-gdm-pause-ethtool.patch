@@ -1,0 +1,72 @@
+--- a/en7581_dp.c
++++ b/en7581_dp.c
+@@ -521,6 +521,52 @@
+ }
+ 
+ /*
++ * Pause parameters (XG040G-NETFIX-MECH item 5).  GDM1 (eth0) is the internal
++ * 10G switch conduit: its link contract is the DTS fixed-link
++ * (speed 10000, full-duplex, pause) mirrored by the GSW CPU-port fixed-link.
++ * There is no phylink instance and the link cannot renegotiate, so report
++ * the contract and refuse changes.  GDM4 (eth1) owns a phylink connected to
++ * the EN8811H PHY, whose 2.5GBASE-T AN resolves pause (the PHY driver also
++ * uses rate matching via pause); the shared phylink helpers read and program
++ * that real state.  GDM2/PON (eth5) has no pause semantics and keeps the
++ * callback absent (EOPNOTSUPP).
++ *
++ * FEC, EEPROM and self-test stay absent on purpose: 2500BASE-X/1G GDM links
++ * define no MAC FEC, the GDM MACs have no EEPROM (the SFP EEPROM lives on the
++ * switch ports eth2..eth4) and there is no MAC self-test engine.  ethtool
++ * reports -EOPNOTSUPP for them, which is the honest capability set.
++ */
++static void en7581_dp_gdm1_get_pauseparam(struct net_device *dev,
++					  struct ethtool_pauseparam *pause)
++{
++	pause->autoneg = 0;
++	pause->rx_pause = 1;
++	pause->tx_pause = 1;
++}
++
++static void en7581_dp_gdm_get_pauseparam(struct net_device *dev,
++					 struct ethtool_pauseparam *pause)
++{
++	struct en7581_gdm_priv *priv = netdev_priv(dev);
++
++	if (!priv->phylink) {
++		memset(pause, 0, sizeof(*pause));
++		return;
++	}
++	phylink_ethtool_get_pauseparam(priv->phylink, pause);
++}
++
++static int en7581_dp_gdm_set_pauseparam(struct net_device *dev,
++					struct ethtool_pauseparam *pause)
++{
++	struct en7581_gdm_priv *priv = netdev_priv(dev);
++
++	if (!priv->phylink)
++		return -EOPNOTSUPP;
++	return phylink_ethtool_set_pauseparam(priv->phylink, pause);
++}
++
++/*
+  * S-11: RouterOS reads /interface ethernet statistics through
+  * ETHTOOL_GSSET_INFO + ETHTOOL_GSTATS on the interface netdev (REA
+  * FUN_00036814 @0x36814, FUN_00036914 @0x36914), not through the switch
+@@ -531,6 +577,7 @@
+ 	.get_drvinfo		= en7581_dp_gdm_get_drvinfo,
+ 	.get_link		= ethtool_op_get_link,
+ 	.get_link_ksettings	= en7581_dp_gdm1_get_link_ksettings,
++	.get_pauseparam		= en7581_dp_gdm1_get_pauseparam,
+ 	.get_sset_count		= en7581_ethstats_get_sset_count,
+ 	.get_strings		= en7581_ethstats_get_strings,
+ 	.get_ethtool_stats	= en7581_ethstats_get_stats,
+@@ -541,6 +588,8 @@
+ 	.get_link		= ethtool_op_get_link,
+ 	.get_link_ksettings	= en7581_dp_gdm_get_link_ksettings,
+ 	.set_link_ksettings	= en7581_dp_gdm_set_link_ksettings,
++	.get_pauseparam		= en7581_dp_gdm_get_pauseparam,
++	.set_pauseparam		= en7581_dp_gdm_set_pauseparam,
+ 	.get_sset_count		= en7581_ethstats_get_sset_count,
+ 	.get_strings		= en7581_ethstats_get_strings,
+ 	.get_ethtool_stats	= en7581_ethstats_get_stats,
